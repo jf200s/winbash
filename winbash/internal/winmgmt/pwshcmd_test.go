@@ -356,6 +356,36 @@ func TestPwshInheritsBashExportedEnv(t *testing.T) {
 	}
 }
 
+// 快照里消失的变量必须真的从引擎里消失 —— 这是 unset 在 ② 层的最后一站。
+//
+// 修前:`WithEnv` 带来的名字只会被**设进**引擎,没有删除这一支;于是会话里
+// `unset X` 之后 `pwsh -c '$env:X'` 仍给旧值。这里钉的是「第二次调用的快照里
+// 没有它 → 引擎里也不能有」。
+//
+// 注意第二次快照**不能是空的**:空 env 表示「不干预」(Run 的契约),那样连
+// 删除都不该发生 —— 真实调用链上 ① 层永远会带上 MSYS / EnvNested / PATH。
+func TestPwshSeesSessionUnset(t *testing.T) {
+	conn := startTestPwsh(t)
+
+	ctx := WithEnv(context.Background(), []string{"WINBASH_UNSET_PROBE=1"})
+	out, errw, exit := runPwshCmdCtx(t, ctx, conn, false, "-c", "$env:WINBASH_UNSET_PROBE")
+	if exit != errs.ExitOK {
+		t.Fatalf("exit=%d stderr=%q", exit, errw)
+	}
+	if got := strings.TrimRight(out, "\n"); got != "1" {
+		t.Fatalf("out=%q(想要 1:常驻引擎看不到 bash 侧的 export)", out)
+	}
+
+	ctx = WithEnv(context.Background(), []string{"WINBASH_UNSET_OTHER=1"})
+	out, errw, exit = runPwshCmdCtx(t, ctx, conn, false, "-c", "$env:WINBASH_UNSET_PROBE")
+	if exit != errs.ExitOK {
+		t.Fatalf("exit=%d stderr=%q", exit, errw)
+	}
+	if strings.TrimRight(out, "\n") != "" {
+		t.Fatalf("out=%q(想要空:unset 之后引擎仍看得到旧值)", out)
+	}
+}
+
 // 带 param(...) 的脚本文件必须能跑。
 //
 // 这里钉的是一个修过的缺陷,不是"顺手多测一条":PowerShell 要求 `param(...)` 是

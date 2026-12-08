@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,6 +65,12 @@ type request struct {
 	// Env 是 KEY=VALUE 列表,由 session.ps1 在脚本**之外**设进引擎进程。
 	// 为什么必须是协议字段而不是脚本前导:见 RunInEnv 的注释。
 	Env []string `json:"env,omitempty"`
+	// Unset 是**裸名字**列表,由 session.ps1 在脚本之外把它们从引擎进程里删掉。
+	// 只放「本引擎注入过、而本次快照里已不存在」的名字,见 RunInEnv。
+	//
+	// 这是**新增的可选字段**:session.ps1 用属性存在性判断读它,字段缺失时
+	// 行为与从前逐字相同,所以旧脚本配新 Go 侧、或新脚本配旧 Go 侧都不会失步。
+	Unset []string `json:"unset,omitempty"`
 }
 
 type meta struct {
@@ -96,6 +103,18 @@ type Conn struct {
 	// 而那时它**正持有** mu —— 若 Close 也要 mu,就是自己等自己(死锁)。
 	dead atomic.Bool
 	once sync.Once
+
+	// injectedMu 护着 injected。单独一把而不是复用 mu:RunInEnv 要跨
+	// 「算待删名字 → 发请求 → 记账」三步持有它,而 call 内部自己会拿 mu ——
+	// 复用就是自己等自己。
+	injectedMu sync.Mutex
+	// injected 记着本引擎**曾经通过 env 字段设进进程**的名字。
+	// 键是大写名(Windows 环境变量名不区分大小写),值是当初的写法。
+	//
+	// 只有这里面的名字才允许被删:引擎启动时继承的系统变量不在快照里,
+	// 「快照里没有就全删」会把它们误伤。记录随 Conn 生命周期存在 ——
+	// 引擎重建就是一个新 Conn,记录自然为空。
+	injected map[string]string
 }
 
 // Start 拉起常驻 pwsh 并完成一次握手。
@@ -181,13 +200,85 @@ func (c *Conn) RunIn(ctx context.Context, cwd, script string) (string, error) {
 // 而同一个文件用原生 `pwsh -File x.ps1` 完全正常。所以环境必须在脚本**之外**设,
 // 也就只能走协议字段。
 //
-// env 为空表示不干预(沿用引擎已继承的环境)。
+// env 为空表示不干预(沿用引擎已继承的环境):此时既不删除也不动记账。
+//
+// 快照里**消失**的名字会被显式删掉(`unset X` 之后 ② 层不能再看到旧值),
+// 但删除范围严格限于本引擎自己注入过的名字 —— 见 injected 的注释。
 func (c *Conn) RunInEnv(ctx context.Context, cwd string, env []string, script string) (string, error) {
-	resp, err := c.call(ctx, request{Op: "run", Script: script, Cwd: cwd, Env: env})
+	req := request{Op: "run", Script: script, Cwd: cwd, Env: env}
+	if env == nil {
+		resp, err := c.call(ctx, req)
+		if err != nil {
+			return "", err
+		}
+		return resp.Out, nil
+	}
+
+	c.injectedMu.Lock()
+	defer c.injectedMu.Unlock()
+	req.Unset = c.namesToUnset(env)
+	resp, err := c.call(ctx, req)
+	c.recordInjected(env, err == nil)
 	if err != nil {
 		return "", err
 	}
 	return resp.Out, nil
+}
+
+// envNames 把 KEY=VALUE 列表拆成名字表:键是大写名,值是当初的写法。
+//
+// 与 session.ps1 同一条规则:按**第一个** = 切,`i <= 0` 的条目(空名,以及
+// Windows 上 `=C:` 这类内部项)直接跳过 —— 它们既设不进去,也不该进注入记录,
+// 否则下一份快照里「没有它们」时会被当成待删名字。
+func envNames(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, kv := range env {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			out[strings.ToUpper(kv[:i])] = kv[:i]
+		}
+	}
+	return out
+}
+
+// namesToUnset 返回本引擎注入过、而本次快照里已经没有的名字(按当初的写法,已排序)。
+//
+// 排序是为了让同一份快照得到同一个请求 —— map 的迭代顺序是随机的。
+func (c *Conn) namesToUnset(env []string) []string {
+	now := envNames(env)
+	var out []string
+	for key, original := range c.injected {
+		if _, stillThere := now[key]; !stillThere {
+			out = append(out, original)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// recordInjected 在一次带 env 的调用之后更新记账。
+//
+// 成功时引擎里「我们设过的名字」正好等于本次快照,直接替换。
+// 失败时(设置/删除失败、cwd 失败、或脚本自己报错)引擎里的状态**不确定**,
+// 取并集最保守:多记一个名字只会让以后多删一次(删一个已不存在的变量是空操作),
+// 少记一个则会让它此后再也删不掉 —— 那正是这次要修的形态。
+//
+// 代价:某个名字若让 .NET **持续**拒绝(SetEnvironmentVariable 抛异常),它会一直
+// 留在记录里,此后**每一次**带 env 的调用都会因为那条 unset 失败而报错 —— 这是
+// 「宁可响亮失败、不要静默漏删」的取舍(换一个引擎/会话即可恢复)。当前 envNames
+// 的 `i > 0` 已排除 .NET 会拒绝的两类名字(空名,以及 `=` 开头的 `=C:` 内部项);
+// 将来若放宽那条过滤,必须同时处理这个后果。
+func (c *Conn) recordInjected(env []string, ok bool) {
+	names := envNames(env)
+	if ok {
+		c.injected = names
+		return
+	}
+	if c.injected == nil {
+		c.injected = make(map[string]string, len(names))
+	}
+	for key, original := range names {
+		c.injected[key] = original
+	}
 }
 
 // call 发一个请求收一个响应。串行化 + 帧校验都在这里。

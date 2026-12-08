@@ -7,7 +7,7 @@
 # 也就没有第二份会话状态可争。
 #
 # 协议(两个方向都是):4 字节小端长度 + 该长度的 UTF-8 JSON。
-#   请求 : {"op":"run|ping","script":"...","cwd":"...","env":["KEY=VALUE",...]}
+#   请求 : {"op":"run|ping","script":"...","cwd":"...","env":["KEY=VALUE",...],"unset":["NAME",...]}
 #   响应 : {"ok":bool,"out":"...","errors":[...],"meta":{"pid":N,"calls":N,"ms":N}}
 #
 # out 一律是 JSON 文本(见文件末尾的包装段),具体怎么渲染由 Go 侧决定 ——
@@ -76,6 +76,35 @@ while ($true) {
             } catch {
                 $__wb_cwdOk = $false
                 $__wb_errors += "cannot change directory to '$($__wb_req.cwd)': $($_.Exception.Message)"
+            }
+        }
+
+        # 删除引擎侧**本会话曾经注入过、而本次快照里已经消失**的名字。
+        #
+        # 为什么需要它:引擎是常驻进程,`unset X` 之后 ① 层的快照里不再有 X,
+        # 但引擎的进程环境里那份值是之前某次同步设进去的 —— 不删的话
+        # `unset X; pwsh -c '$env:X'` 仍给旧值,与真 bash 相反。
+        #
+        # 名字由 Go 侧算好(只删本引擎注入过的),这里**不做**「快照里没有就删」的推断:
+        # 引擎启动时继承的系统变量不在快照里,全删会把它们误伤。
+        #
+        # 必须排在设置 env **之前**:万一两边出现同名,后设的赢 —— 快照才是权威。
+        if ($__wb_req.PSObject.Properties.Match('unset').Count -gt 0 -and $__wb_req.unset) {
+            foreach ($__wb_unsetEntry in @($__wb_req.unset)) {
+                $__wb_unsetName = [string]$__wb_unsetEntry
+                # 与 env 同一条底线:空名与 `=C:` 这类 Windows 内部项既设不进去也不该动。
+                if ([string]::IsNullOrEmpty($__wb_unsetName) -or $__wb_unsetName.StartsWith('=')) { continue }
+                try {
+                    # 必须是 [NullString]::Value,不能写 $null 或 '':PowerShell 会把 $null
+                    # 绑成**空串**传给 .NET,那样变量只是变成空值、仍然存在
+                    # (实测 Test-Path Env:X 仍为 True),等于没删。
+                    [Environment]::SetEnvironmentVariable($__wb_unsetName, [NullString]::Value)
+                } catch {
+                    # 响亮失败:静默跳过会让脚本读到一个"看起来对"的旧值,
+                    # 那正是这一层存在的意义要消灭的形态。
+                    $__wb_cwdOk = $false
+                    $__wb_errors += "cannot unset environment variable '$__wb_unsetName': $($_.Exception.Message)"
+                }
             }
         }
 

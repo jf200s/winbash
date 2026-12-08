@@ -499,6 +499,37 @@ func TestSessionPATHExportTakesEffectAcrossProcesses(t *testing.T) {
 	}
 }
 
+// TestSessionUnsetHidesEngineEnvAcrossProcesses 钉住「unset 之后 ② 层看不到旧值」这条
+// 跨进程事实(AGENTS.md §4.3:动了协议/生命周期语义,端到端必须亲手跑)。
+//
+// 两个请求来自**不同的 client 进程**,落在同一个 daemon、同一个会话上 —— 常驻 pwsh
+// 的进程环境是它启动那一刻继承的、加上每次同步设进去的;只在包内调用里断言,证不到
+// 「两次调用之间引擎的状态被清理干净」。
+func TestSessionUnsetHidesEngineEnvAcrossProcesses(t *testing.T) {
+	exe := buildWinbash(t)
+	endpoint := benchEndpoint(t)
+	t.Cleanup(func() { runWinbash(t, exe, endpoint, "--stop") })
+
+	runOrFail := func(args ...string) string {
+		t.Helper()
+		out, code := runWinbash(t, exe, endpoint, args...)
+		if code != 0 {
+			t.Fatalf("%v 失败 exit=%d out=%q", args, code, out)
+		}
+		return strings.TrimRight(out, "\r\n")
+	}
+
+	// 请求 1:export 之后 ② 层必须看得到(快照经 env 字段同步进引擎)。
+	if out := runOrFail("-c", `export WB_E2E=1; pwsh -c '$env:WB_E2E'`); out != "1" {
+		t.Fatalf("export 之后 ② 层看不到变量: out=%q", out)
+	}
+
+	// 请求 2:另一个 client 进程、同一个 daemon/会话 —— unset 之后必须是空。
+	if out := runOrFail("-c", `unset WB_E2E; pwsh -c '$env:WB_E2E'`); out != "" {
+		t.Fatalf("unset 之后 ② 层仍看得到旧值: out=%q", out)
+	}
+}
+
 // TestSameSessionKeepsStateAndStaysSerial 钉住「同一会话内仍然串行且状态持久」。
 //
 // 这是并行的**代价边界**:状态只在会话内连续。两条一起断言,因为它们是同一件事的

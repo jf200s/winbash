@@ -308,6 +308,208 @@ func TestTailBufferKeepsOnlyLastBytesAndHintJoinsLines(t *testing.T) {
 	}
 }
 
+// —— unset:快照里消失的名字必须从常驻引擎里删掉 ——
+//
+// 修前的形态:`unset X` 之后 ① 层的快照里没有 X 了,但常驻引擎的进程环境是它**启动
+// 那一刻**继承的、再加上以前每次同步设进去的 —— 于是 `pwsh -c '$env:X'` 仍给旧值,
+// 与真 bash 相反。
+//
+// 边界(刻意不做):只删**本引擎通过 env 字段注入过**的名字。引擎启动时继承的系统变量
+// 不在快照里,「快照里没有就全删」会把它们误伤。
+
+// 快照里消失的名字必须被**删掉**,而不是设成空串 —— 空串仍然 `Test-Path Env:X`,
+// 那是另一种"看起来对"。
+func TestRunInEnvUnsetsNamesMissingFromSnapshot(t *testing.T) {
+	c := startConn(t)
+	ctx := context.Background()
+
+	if _, err := c.RunInEnv(ctx, "", []string{"WB_UNSET_A=1", "WB_UNSET_B=2"}, "$env:WB_UNSET_A"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.RunInEnv(ctx, "", []string{"WB_UNSET_B=2"}, "$env:WB_UNSET_A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out) != "null" {
+		t.Fatalf("快照里已经没有 WB_UNSET_A 了,引擎却还看得到它: %q", out)
+	}
+
+	// 必须是真删:留着空串的话 `Test-Path Env:X` 仍是 True。
+	out, err = c.RunInEnv(ctx, "", []string{"WB_UNSET_B=2"}, "Test-Path Env:WB_UNSET_A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out) != "false" {
+		t.Fatalf("WB_UNSET_A 只是被设成了空串,并没有删掉: %q", out)
+	}
+}
+
+// 反向边界:从未注入过的名字一律不动 —— 引擎继承的系统变量不在快照里,
+// 全删会把它们误伤(issue 建议的"快照里没有就全删"就栽在这里)。
+func TestRunInEnvKeepsNamesItNeverInjected(t *testing.T) {
+	c := startConn(t)
+	ctx := context.Background()
+
+	if _, err := c.Run(ctx, "[Environment]::SetEnvironmentVariable('WB_UNSET_NEVER','kept')"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.RunInEnv(ctx, "", []string{"WB_UNSET_OTHER=1"}, "$env:WB_UNSET_NEVER")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out) != `"kept"` {
+		t.Fatalf("本引擎从未注入过的 WB_UNSET_NEVER 被删了: %q", out)
+	}
+}
+
+// Windows 环境变量名不区分大小写:`export x=1` 之后 `unset X` 必须删得掉,
+// 反过来快照里换成另一个大小写时又绝不能当成"消失"去删。
+func TestRunInEnvUnsetComparesNamesCaseInsensitively(t *testing.T) {
+	c := startConn(t)
+	ctx := context.Background()
+
+	for _, tc := range []struct{ injected, next string }{
+		{"WB_UNSET_CI_A", "wb_unset_ci_a"},
+		{"wb_unset_ci_b", "WB_UNSET_CI_B"},
+	} {
+		if _, err := c.RunInEnv(ctx, "", []string{tc.injected + "=1"}, "1"); err != nil {
+			t.Fatal(err)
+		}
+		out, err := c.RunInEnv(ctx, "", []string{tc.next + "=2"}, "$env:"+tc.injected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(out) != `"2"` {
+			t.Fatalf("注入 %q 后快照给的是 %q,引擎却把它删了(名字比较大小写敏感?): %q", tc.injected, tc.next, out)
+		}
+	}
+
+	// 反方向:换个大小写之后从快照里消失,照样要删得掉。
+	if _, err := c.RunInEnv(ctx, "", []string{"WB_UNSET_CI_A=1"}, "1"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.RunInEnv(ctx, "", []string{"WB_UNSET_OTHER=1"}, "$env:WB_UNSET_CI_A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out) != "null" {
+		t.Fatalf("WB_UNSET_CI_A 已经不在快照里,引擎却还看得到: %q", out)
+	}
+}
+
+// env == nil 是 Run / RunIn 的契约:不干预、也不动记账。
+func TestRunInEnvNilEnvNeitherDeletesNorForgets(t *testing.T) {
+	c := startConn(t)
+	ctx := context.Background()
+
+	if _, err := c.RunInEnv(ctx, "", []string{"WB_UNSET_RUN=1"}, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 不干预:变量原样留着。
+	out, err := c.Run(ctx, "$env:WB_UNSET_RUN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out) != `"1"` {
+		t.Fatalf("Run(env == nil) 干预了引擎: %q", out)
+	}
+
+	// 不清空记账:下一次带 env 的调用仍然必须把它删掉。
+	out, err = c.RunInEnv(ctx, "", []string{}, "$env:WB_UNSET_RUN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out) != "null" {
+		t.Fatalf("Run 把注入记录清掉了,后续 unset 删不掉 WB_UNSET_RUN: %q", out)
+	}
+}
+
+// 引擎重建 = 一个全新的 Conn:注入记录必须为空,上一个引擎设过的名字不能带过来。
+func TestFreshEngineStartsWithNoInjectedNames(t *testing.T) {
+	ctx := context.Background()
+
+	old := startConn(t)
+	if _, err := old.RunInEnv(ctx, "", []string{"WB_UNSET_REBUILD=1"}, "1"); err != nil {
+		t.Fatal(err)
+	}
+	// 让旧引擎失效 —— 与 ② 层 psEngine 判定重建走的是同一条路(超时即单向失效)。
+	deadline, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if _, err := old.RunIn(deadline, "", "Start-Sleep -Seconds 30"); err == nil {
+		t.Fatal("预期超时")
+	}
+	if !old.Dead() {
+		t.Fatal("旧引擎应当已经失效")
+	}
+
+	fresh := startConn(t)
+	if _, err := fresh.Run(ctx, "[Environment]::SetEnvironmentVariable('WB_UNSET_REBUILD','kept')"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := fresh.RunInEnv(ctx, "", []string{"WB_UNSET_OTHER=1"}, "$env:WB_UNSET_REBUILD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out) != `"kept"` {
+		t.Fatalf("新引擎删掉了一个自己从未注入过的名字(注入记录跨引擎泄漏?): %q", out)
+	}
+}
+
+// `=C:` 这类 Windows 内部项(i <= 0)既设不进去也不该动:它们不能进注入记录,
+// 否则下一份快照里"没有它们"时会被当成待删名字送下去。
+//
+// 这里**直接断言记账本身**,而不是只看「有没有报错」。后者对「把 i > 0 改成 i >= 0」
+// 那种变异是假绿:那样 `=C:=x` 会以空名进记录,而 session.ps1 的空名检查会把它吞掉,
+// 调用照样成功(评审实测)。空名键才是那个变异真正留下的痕迹。
+func TestRunInEnvIgnoresInternalNamesWhenTrackingInjected(t *testing.T) {
+	c := startConn(t)
+	ctx := context.Background()
+
+	if _, err := c.RunInEnv(ctx, "", []string{"=C:=x", "WB_UNSET_INTERNAL=1"}, "1"); err != nil {
+		t.Fatalf("带 =C: 内部项的快照不该报错: %v", err)
+	}
+
+	c.injectedMu.Lock()
+	got := c.injected
+	c.injectedMu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("注入记录里应只有 WB_UNSET_INTERNAL 一个名字,实得 %d 个: %v", len(got), got)
+	}
+	if _, hasEmpty := got[""]; hasEmpty {
+		t.Fatalf("`=C:=x` 以空名的形式进了注入记录: %v", got)
+	}
+	if _, ok := got["WB_UNSET_INTERNAL"]; !ok {
+		t.Fatalf("注入记录里没有 WB_UNSET_INTERNAL: %v", got)
+	}
+
+	// 下一份快照里 =C: 必然不在,但它从来没进记录 —— 不该被当成待删名字送下去。
+	if _, err := c.RunInEnv(ctx, "", []string{"WB_UNSET_INTERNAL=1"}, "1"); err != nil {
+		t.Fatalf("=C: 内部项被当成了待删名字送进了引擎: %v", err)
+	}
+}
+
+// 删除失败必须**响亮**:与设置失败同一条底线 —— 写进 errors 并让本次调用失败,
+// 不得静默跳过(否则脚本会读到一个"看起来对"的旧值)。
+//
+// 正常调用链永远送不出含 `=` 的名字(envNames 按第一个 = 切,`i <= 0` 的条目根本不进
+// 注入记录),所以这里直接构造请求来逼出引擎侧那一支:Windows 的 .NET 明确拒绝
+// 名字里带等号,于是 session.ps1 的 catch 会被真正触发。
+func TestUnsetFailureIsReportedAndFailsTheCall(t *testing.T) {
+	c := startConn(t)
+	_, err := c.call(context.Background(), request{
+		Op:     "run",
+		Script: "1",
+		Unset:  []string{"A=B"},
+	})
+	if err == nil {
+		t.Fatal("删除失败被静默吞掉了")
+	}
+	if !strings.Contains(err.Error(), "cannot unset environment variable") {
+		t.Fatalf("错误没有点名是删除失败: %v", err)
+	}
+}
+
 // 「找不到解释器」是 Windows 上最典型的翻车形态:PATH 里没有 pwsh 时,
 // 必须按候选路径找到本机安装;全都落空才退回裸名字 "pwsh.exe"(让 exec 报自己的错)。
 func TestFindPwshFindsKnownInstallsWhenPathMisses(t *testing.T) {

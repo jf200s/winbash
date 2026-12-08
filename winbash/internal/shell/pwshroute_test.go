@@ -41,6 +41,34 @@ func TestLayerThreeCommandsDoNotStartTheEngine(t *testing.T) {
 	}
 }
 
+// ① 层的 `unset` 必须一路走到 ② 层的常驻引擎。
+//
+// 修前的形态:快照里没有的名字只是**不再被设置**,引擎进程里那份旧值还在 ——
+// `unset X` 之后 `pwsh -c '$env:X'` 仍给旧值,而真 bash 给空。两次 Run 必须落在
+// **同一个会话**上(会话是持久的,引擎也是),否则测到的是两个进程各自的初始环境。
+func TestPwshSubcommandSeesSessionUnset(t *testing.T) {
+	s := NewSession()
+	defer s.Close()
+
+	out, exit, errsOut := s.Run(context.Background(),
+		`export WINBASH_UNSET_PROBE=1; pwsh -c '$env:WINBASH_UNSET_PROBE'`, false)
+	if exit != 0 {
+		t.Fatalf("exit=%d errs=%v", exit, errsOut)
+	}
+	if strings.TrimSpace(out) != "1" {
+		t.Fatalf("out=%q(want 1)", out)
+	}
+
+	out, exit, errsOut = s.Run(context.Background(),
+		`unset WINBASH_UNSET_PROBE; pwsh -c '$env:WINBASH_UNSET_PROBE'`, false)
+	if exit != 0 {
+		t.Fatalf("exit=%d errs=%v", exit, errsOut)
+	}
+	if strings.TrimSpace(out) != "" {
+		t.Fatalf("out=%q(want 空:unset 之后 ② 层仍看得到旧值)", out)
+	}
+}
+
 // ② 层的 env/dir ctx 值现在只对 `pwsh` 子命令构造(shell.go 的 layerWinmgmt 分支
 // 按命令名收进了 if)。这条从 ① 层会话一路走到常驻引擎,钉住「pwsh 拿得到
 // export 的环境变量、以及会话 cd 过的目录」:分支收错了对象(比如漏掉 pwsh),
