@@ -135,3 +135,108 @@ func TestMountsFollowInjectedNonStandardUsrBin(t *testing.T) {
 		t.Fatalf("/ 挂载点没跟上:got=%q ok=%v", got, ok)
 	}
 }
+
+// ---- ③~⑥ 的输出解析:纯函数,不依赖本机装没装 ----
+// 与 internal/shell/pathsearch_probe_test.go 的同名用例是同一份断言的两处实现。
+
+// 样本取自本机实测(`reg query HKLM\SOFTWARE\GitForWindows /v InstallPath`)。
+func TestParseRegSZ(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"本机实测输出", "HKEY_LOCAL_MACHINE\\SOFTWARE\\GitForWindows\r\n    InstallPath    REG_SZ    C:\\Program Files\\Git\r\n", `C:\Program Files\Git`},
+		{"键不存在", "ERROR: The system was unable to find the specified registry key or value.\r\n", ""},
+		{"空输出", "", ""},
+		{"值是空的", "    InstallPath    REG_SZ    \r\n", ""},
+		{"REG_EXPAND_SZ 不采信", "    InstallPath    REG_EXPAND_SZ    %ProgramFiles%\\Git\r\n", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := parseRegSZ(c.in); got != c.want {
+				t.Fatalf("parseRegSZ(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// 样本取自本机实测(`where git` 给两条:ucrt64\bin 与 cmd)。
+func TestParseWhereOutput(t *testing.T) {
+	in := "C:\\Program Files\\Git\\ucrt64\\bin\\git.exe\r\nC:\\Program Files\\Git\\cmd\\git.exe\r\n"
+	got := parseWhereOutput(in)
+	want := []string{`C:\Program Files\Git\ucrt64\bin\git.exe`, `C:\Program Files\Git\cmd\git.exe`}
+	if len(got) != len(want) {
+		t.Fatalf("parseWhereOutput 数量不对:got=%q want=%q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 条不对:got=%q want=%q", i, got[i], want[i])
+		}
+	}
+
+	if got := parseWhereOutput("C:\\x\\git.cmd\r\nC:\\y\\git.exe\r\n"); len(got) != 1 || got[0] != `C:\y\git.exe` {
+		t.Fatalf("应只留 git.exe:got=%q", got)
+	}
+	if got := parseWhereOutput(""); len(got) != 0 {
+		t.Fatalf("空输出应给空切片:got=%q", got)
+	}
+}
+
+// 样本取自本机实测(`git --exec-path` 给 `C:/Program Files/Git/ucrt64/libexec/git-core`)。
+func TestParseExecPathOutput(t *testing.T) {
+	if got := parseExecPathOutput("\r\nC:/Program Files/Git/ucrt64/libexec/git-core\r\n"); len(got) != 1 || got[0] != "C:/Program Files/Git/ucrt64/libexec/git-core" {
+		t.Fatalf("应取第一行非空:got=%q", got)
+	}
+	if got := parseExecPathOutput("  \r\n\r\n"); len(got) != 0 {
+		t.Fatalf("全空应给空切片:got=%q", got)
+	}
+}
+
+func TestUsrBinUnderAncestors(t *testing.T) {
+	got := usrBinUnderAncestors(`C:\Program Files\Git\ucrt64\bin`)
+	want := []string{
+		`C:\Program Files\Git\ucrt64\bin\usr\bin`,
+		`C:\Program Files\Git\ucrt64\usr\bin`,
+		`C:\Program Files\Git\usr\bin`,
+		`C:\Program Files\usr\bin`,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("回溯层数不对:got=%q want=%q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 层不对:got=%q want=%q", i, got[i], want[i])
+		}
+	}
+
+	got = usrBinUnderAncestors(`C:/Program Files/Git/ucrt64/libexec/git-core`)
+	if len(got) != 4 || got[3] != `C:\Program Files\Git\usr\bin` {
+		t.Fatalf("exec-path 形态应回溯到安装根:got=%q", got)
+	}
+
+	if got := usrBinUnderAncestors(`C:\`); len(got) != 1 || got[0] != `C:\usr\bin` {
+		t.Fatalf("盘根处应停下:got=%q", got)
+	}
+	if got := usrBinUnderAncestors(""); len(got) != 0 {
+		t.Fatalf("空输入应给空切片:got=%q", got)
+	}
+}
+
+// 这条是**真机**验证:静态候选全 miss 时,动态探测链必须能独立找到 usr\bin。
+// 挂载表侧与 ③ 层用的是同一份逻辑,所以这里也要跑一遍 —— 两处分叉是最容易漏的。
+func TestDynamicChainFindsUsrBinOnThisMachine(t *testing.T) {
+	cands := gitBashUsrBinDynamicCandidates()
+	for i, c := range cands {
+		t.Logf("动态候选 %d: %s  可用=%v", i, c, hasGitBash(c))
+	}
+	p := &gitBashProbe{static: nil, dynamic: func() []string { return cands }}
+	got := p.resolve()
+	if got == "" {
+		t.Skip("这台机器上动态探测链也没找到 Git Bash(没装,或 reg/where/git 都不可用)")
+	}
+	if !hasGitBash(got) {
+		t.Fatalf("探测链交出的目录不可用:got=%q", got)
+	}
+	t.Logf("动态探测链命中: %s", got)
+}
