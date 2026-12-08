@@ -129,10 +129,13 @@ func TestSvcStartTypeIsAWordNotARawEnumNumber(t *testing.T) {
 		if regexp.MustCompile(`^\d+$`).MatchString(fields[2]) {
 			t.Fatalf("StartType leaked as a raw enum number: %q", line)
 		}
-		if !regexp.MustCompile(`(?i)^(automatic|manual|disabled|boot|system)$`).MatchString(fields[2]) {
+		// `unknown` 不是 ServiceStartMode / ServiceControllerStatus 的枚举值，而是**我们**给
+		// null 的兜底：Get-Service 自己就会对少数服务给 null（本机实测 McmSvc 的 StartType）。
+		// 放宽白名单是为了让「不是裸数字」这条断言继续成立，不是为了让测试变绿而放水。
+		if !regexp.MustCompile(`(?i)^(automatic|manual|disabled|boot|system|unknown)$`).MatchString(fields[2]) {
 			t.Fatalf("unexpected StartType word %q in %q", fields[2], line)
 		}
-		if !regexp.MustCompile(`(?i)^(running|stopped|startpending|stoppending|paused|pausepending|continuepending)$`).MatchString(fields[1]) {
+		if !regexp.MustCompile(`(?i)^(running|stopped|startpending|stoppending|paused|pausepending|continuepending|unknown)$`).MatchString(fields[1]) {
 			t.Fatalf("unexpected Status word %q in %q", fields[1], line)
 		}
 	}

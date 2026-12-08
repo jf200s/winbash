@@ -255,7 +255,7 @@ BRE 这一条是修过的:**早先默认按整串字面匹配**,于是这几个�
 
 | 命令 | 参数 |
 |---|---|
-| `svc` | `list [--running\|--stopped] [--header]` · `status <名称>` · `start\|stop\|restart <名称>` |
+| `svc` | `list [--running\|--stopped] [--header]` · `status <名称>` · `start\|stop\|restart <名称>`;`Status` / `StartType` 取不到时（`Get-Service` 自己会给 null，少数服务如此）给 `Unknown` |
 | `reg` | `get <键> [值名] [--header]` · `set <键> <值名> <数据> [--type T]` · `del <键> [值名]` · `keys <键>` |
 | `ps` | `[名称或PID] [--header]`;经典旗标(`aux` / `-ef` / `-e` / `-f` / `-l` / `-u` / `-p`)与其它 `-` 开头参数**响亮拒绝**并给等价写法 |
 | `sys` | `[os\|cpu\|mem\|disk] [--header]` |
