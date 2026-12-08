@@ -301,6 +301,45 @@ func TestDetachUsageGuards(t *testing.T) {
 	}
 }
 
+// --wait 只对 --detach 有意义:它让父进程等脱离的子进程跑完并回传真实退出码。
+// 不带 --detach 时本进程自己就是执行者,没有子进程可等 —— 静默忽略会让人以为
+// 「退出码被回传了」。重复给同一个开关同样不能静默取最后一个。
+//
+// 报错是三行式(错在哪 / 为什么 / 怎么办),与「响亮拒绝」的底线同一原则。
+// 涉管理开关的组合都配了坏端点:万一守卫退化,--serve 在目录端点上秒败、
+// --stop/--status 连不上很快返回 1 —— 用例照样红,不会假绿,也不会挂住前台 daemon。
+func TestWaitUsageGuards(t *testing.T) {
+	combos := [][]string{
+		{"--wait"},                                       // 裸 --wait:没有 --detach
+		{"--wait", "-c", "echo hi"},                      // 脚本照跑、--wait 被静默吞掉 —— 不行
+		{"--wait", "ls", "-l"},                           // 位置参数同理
+		{"--wait", "--status", "--endpoint", tmpEndpoint(t)},
+		{"--wait", "--stop", "--endpoint", tmpEndpoint(t)},
+		{"--wait", "--serve", "--endpoint", t.TempDir()},
+		{"--wait", "--wait"}, // 重复给:不能静默取最后一个
+		{"--detach", "--wait", "--wait", "-c", "echo hi", "--endpoint", tmpEndpoint(t)},
+	}
+	for _, c := range combos {
+		code, out, errOut := runCLI(t, c...)
+		if code != 2 {
+			t.Errorf("%v: code=%d want 2 (组合不合法不能静默放过) out=%q stderr=%q", c, code, out, errOut)
+		}
+		if !strings.Contains(errOut, "--wait") || !strings.Contains(errOut, "怎么办") {
+			t.Errorf("%v: stderr 应当点名 --wait 并给出三行式指路, got %q", c, errOut)
+		}
+	}
+
+	// --detach --wait 但没给 -c:仍由 --detach 自己的守卫拦下(位置参数不算脚本文本)。
+	for _, c := range [][]string{
+		{"--detach", "--wait"},
+		{"--detach", "--wait", "ls", "-l"},
+	} {
+		if code, _, errOut := runCLI(t, c...); code != 2 {
+			t.Errorf("%v: code=%d want 2 stderr=%q", c, code, errOut)
+		}
+	}
+}
+
 // run 的主路径:真拉起一个 daemon(端点指向临时目录),跑一条命令。
 func TestEchoRunsThroughARealDaemon(t *testing.T) {
 	ep := tmpEndpoint(t)
