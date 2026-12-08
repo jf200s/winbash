@@ -261,6 +261,12 @@ func (c *Conn) namesToUnset(env []string) []string {
 // 失败时(设置/删除失败、cwd 失败、或脚本自己报错)引擎里的状态**不确定**,
 // 取并集最保守:多记一个名字只会让以后多删一次(删一个已不存在的变量是空操作),
 // 少记一个则会让它此后再也删不掉 —— 那正是这次要修的形态。
+//
+// 代价:某个名字若让 .NET **持续**拒绝(SetEnvironmentVariable 抛异常),它会一直
+// 留在记录里,此后**每一次**带 env 的调用都会因为那条 unset 失败而报错 —— 这是
+// 「宁可响亮失败、不要静默漏删」的取舍(换一个引擎/会话即可恢复)。当前 envNames
+// 的 `i > 0` 已排除 .NET 会拒绝的两类名字(空名,以及 `=` 开头的 `=C:` 内部项);
+// 将来若放宽那条过滤,必须同时处理这个后果。
 func (c *Conn) recordInjected(env []string, ok bool) {
 	names := envNames(env)
 	if ok {

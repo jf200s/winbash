@@ -458,6 +458,10 @@ func TestFreshEngineStartsWithNoInjectedNames(t *testing.T) {
 
 // `=C:` 这类 Windows 内部项(i <= 0)既设不进去也不该动:它们不能进注入记录,
 // 否则下一份快照里"没有它们"时会被当成待删名字送下去。
+//
+// 这里**直接断言记账本身**,而不是只看「有没有报错」。后者对「把 i > 0 改成 i >= 0」
+// 那种变异是假绿:那样 `=C:=x` 会以空名进记录,而 session.ps1 的空名检查会把它吞掉,
+// 调用照样成功(评审实测)。空名键才是那个变异真正留下的痕迹。
 func TestRunInEnvIgnoresInternalNamesWhenTrackingInjected(t *testing.T) {
 	c := startConn(t)
 	ctx := context.Background()
@@ -465,6 +469,21 @@ func TestRunInEnvIgnoresInternalNamesWhenTrackingInjected(t *testing.T) {
 	if _, err := c.RunInEnv(ctx, "", []string{"=C:=x", "WB_UNSET_INTERNAL=1"}, "1"); err != nil {
 		t.Fatalf("带 =C: 内部项的快照不该报错: %v", err)
 	}
+
+	c.injectedMu.Lock()
+	got := c.injected
+	c.injectedMu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("注入记录里应只有 WB_UNSET_INTERNAL 一个名字,实得 %d 个: %v", len(got), got)
+	}
+	if _, hasEmpty := got[""]; hasEmpty {
+		t.Fatalf("`=C:=x` 以空名的形式进了注入记录: %v", got)
+	}
+	if _, ok := got["WB_UNSET_INTERNAL"]; !ok {
+		t.Fatalf("注入记录里没有 WB_UNSET_INTERNAL: %v", got)
+	}
+
+	// 下一份快照里 =C: 必然不在,但它从来没进记录 —— 不该被当成待删名字送下去。
 	if _, err := c.RunInEnv(ctx, "", []string{"WB_UNSET_INTERNAL=1"}, "1"); err != nil {
 		t.Fatalf("=C: 内部项被当成了待删名字送进了引擎: %v", err)
 	}
