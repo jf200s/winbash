@@ -1317,6 +1317,90 @@ func TestDetachSpawnsIndependentProcess(t *testing.T) {
 	}
 }
 
+// ---- --detach --wait:父进程等子进程,并回传它的真实退出码 ----
+//
+// 现状(issue #4):--detach 的父进程只要 Start() 成功就 exit 0 —— 脚本非零退出、
+// 语法错、daemon 起不来全都只落在日志里,调用方永远拿到 0。--detach --wait 是
+// 显式开关:父进程改为 Wait,退出码与子进程一致。默认(不带 --wait)语义一字不变,
+// 由上面的 TestDetachSpawnsIndependentProcess 钉着。
+
+// detachLogPath 从 --detach 父进程的输出里取日志完整路径(格式:
+// winbash: 已脱离启动,pid=12345,日志: C:\…\xxx.log),并注册删除。
+func detachLogPath(t *testing.T, out string) string {
+	t.Helper()
+	const logMarker = "日志: "
+	li := strings.Index(out, logMarker)
+	if li < 0 {
+		t.Fatalf("--detach 的输出应当含日志路径,实际: %q", out)
+	}
+	logPath := strings.TrimSpace(out[li+len(logMarker):])
+	if nl := strings.IndexAny(logPath, "\r\n"); nl >= 0 {
+		logPath = logPath[:nl]
+	}
+	t.Cleanup(func() { _ = os.Remove(logPath) })
+	return logPath
+}
+
+// 失败路径一:脚本自己以非零码退出。父进程必须拿到 7,而不是「拉起成功 = 0」。
+func TestDetachWaitPropagatesScriptExitCode(t *testing.T) {
+	exe := buildWinbash(t)
+	endpoint := benchEndpoint(t)
+	t.Cleanup(func() { stopAndWait(t, exe, endpoint) })
+
+	if out, code := runWinbash(t, exe, endpoint, "-c", "echo warm"); code != 0 {
+		t.Fatalf("预热失败 exit=%d out=%q", code, out)
+	}
+
+	out, code := runWinbash(t, exe, endpoint, "--detach", "--wait",
+		"-c", "echo DETACH-WAIT-OUT; exit 7")
+	if code != 7 {
+		t.Fatalf("--detach --wait 应当回传子进程的退出码 7,实际 exit=%d out=%q", code, out)
+	}
+
+	logPath := detachLogPath(t, out)
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("读日志失败: %v", err)
+	}
+	if !strings.Contains(string(data), "DETACH-WAIT-OUT") {
+		t.Errorf("日志应当含子进程的 stdout(DETACH-WAIT-OUT),实际: %q", string(data))
+	}
+	// --wait 是父进程自己的开关,绝不能转发给子进程。子进程认识 --wait,但它没有
+	// --detach,泄露时会走三行式守卫并 exit 2 —— 判据钉在这句守卫文案上(旧的
+	// "not defined" 断言已失效:那是 --wait 还不存在时的表现,现在恒绿)。
+	if strings.Contains(string(data), "--wait 只对 --detach 有意义") {
+		t.Errorf("--wait 被转发给了子进程: %q", string(data))
+	}
+}
+
+// 失败路径二:脚本语法错。父进程的退出码必须与「同一条脚本直接跑」拿到的码一致
+// —— 判据取「一致」而不是写死某个数字,是因为语法错的码归 shell 层定(当前是 2),
+// 这里要钉的是「父进程不吞掉它」。
+func TestDetachWaitPropagatesSyntaxErrorExitCode(t *testing.T) {
+	exe := buildWinbash(t)
+	endpoint := benchEndpoint(t)
+	t.Cleanup(func() { stopAndWait(t, exe, endpoint) })
+
+	if out, code := runWinbash(t, exe, endpoint, "-c", "echo warm"); code != 0 {
+		t.Fatalf("预热失败 exit=%d out=%q", code, out)
+	}
+
+	const badScript = "if"
+	direct, directCode := runWinbash(t, exe, endpoint, "-c", badScript)
+	if directCode == 0 {
+		t.Fatalf("前提不成立:语法错脚本直接跑应当非零,实际 exit=0 out=%q", direct)
+	}
+
+	out, code := runWinbash(t, exe, endpoint, "--detach", "--wait", "-c", badScript)
+	if code == 0 {
+		t.Fatalf("--detach --wait 遇到子进程失败必须非零,实际 exit=0 out=%q", out)
+	}
+	if code != directCode {
+		t.Fatalf("--detach --wait 的退出码应与子进程一致: detach=%d direct=%d out=%q", code, directCode, out)
+	}
+	_ = detachLogPath(t, out)
+}
+
 // ---- kill 内建的端到端(两条都只杀**测试自己拉起**的进程) ----
 //
 // 为什么第一条要用 PowerShell 拉起(而不是像第二条那样直接 exec.Command):

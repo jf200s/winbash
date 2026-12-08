@@ -5,12 +5,15 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +32,34 @@ const (
 	// createNewProcessGroup:独立进程组,不随调用方的 Ctrl+C/控制台事件被连坐。
 	createNewProcessGroup = 0x00000200 // CREATE_NEW_PROCESS_GROUP
 )
+
+// keepDetachLogs 是 `--detach` 日志在 %TEMP% 里保留的份数(按 mtime 新的留下)。
+// 每次 --detach 都新建一个日志,不清理就是只增不减;20 份够回看最近几次的脱离
+// 任务,再多也不必 —— 老的日志没人看,而它们占的是用户的临时目录。
+const keepDetachLogs = 20
+
+// waitFlag 记下 --wait 被给了几次。
+//
+// 用 flag.Value 而不是 BoolVar:flag 包对重复给的开关是「静默取最后一个」,而
+// `--wait --wait=false` 这种自相矛盾的写法必须响亮拒绝(项目底线:不静默做错事)。
+// IsBoolFlag 让 `--wait` 不带值也能用,与其它 bool 开关的写法一致。
+type waitFlag struct {
+	value bool
+	count int
+}
+
+func (w *waitFlag) String() string   { return strconv.FormatBool(w.value) }
+func (w *waitFlag) IsBoolFlag() bool { return true }
+
+func (w *waitFlag) Set(v string) error {
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return err
+	}
+	w.count++
+	w.value = b
+	return nil
+}
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -49,6 +80,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		status   bool
 		fresh    bool
 		detach   bool
+		wait     waitFlag
 		session  string
 		endpoint string
 		idle     time.Duration
@@ -67,6 +99,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&fresh, "fresh", false, "这条命令跑在一次性会话里:之前的变量/set -e/trap/cwd 影响不到它,它也不影响后面的命令")
 	fs.BoolVar(&fresh, "no-state", false, "同 --fresh")
 	fs.BoolVar(&detach, "detach", false, "把脚本交给一个脱离的 winbash 子进程执行,本进程立即返回;子进程输出写入日志文件,日志路径随 pid 一起打印。要求与 -c/--script 同用")
+	fs.Var(&wait, "wait", "与 --detach 同用:父进程等脱离的子进程跑完,并回传子进程的真实退出码(不带时父进程立即返回 exit 0)")
 	fs.StringVar(&session, "session", os.Getenv("WINBASH_SESSION_NAME"),
 		"落到哪个会话:同名会话内串行且状态持久,不同名会话之间并行。默认从环境变量 WINBASH_SESSION_NAME 取,空 = 默认会话")
 	fs.StringVar(&endpoint, "endpoint", defaultEndpoint(), "daemon 的端口文件路径")
@@ -137,6 +170,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if detach && !explicit["c"] && !explicit["script"] {
 		fmt.Fprintln(stderr, "winbash: --detach 必须与 -c/--script 同用(位置参数不算:要脱离执行的脚本文本得写在 -c 后)")
+		return 2
+	}
+
+	// --wait 是 --detach 的修饰开关:它只决定父进程等不等子进程。
+	//
+	// 重复给同一个开关时 flag 包会静默取最后一个 —— `--wait --wait=false` 这种
+	// 自相矛盾的写法必须响亮拒绝,否则调用方以为在等、实际立即返回。
+	if wait.count > 1 {
+		fmt.Fprintln(stderr, "winbash: --wait 给了多次:按最后一次本可判定,但本项目不猜")
+		fmt.Fprintln(stderr, "原因: 重复给同一个开关时 flag 包会静默取最后一个,而 --wait 决定的是父进程的退出码")
+		fmt.Fprintln(stderr, "怎么办: 只写一次 --wait(要等就 --detach --wait -c '…',不等就只写 --detach)")
+		return 2
+	}
+	// 不带 --detach 时本进程自己就是执行者,没有子进程可等;与 --serve/--stop/
+	// --status 同给也一样。静默忽略会让人以为退出码被回传了。
+	if wait.value && !detach {
+		fmt.Fprintln(stderr, "winbash: --wait 只对 --detach 有意义:它让父进程等脱离的子进程跑完,并回传子进程的真实退出码")
+		fmt.Fprintln(stderr, "原因: 不带 --detach 时本进程自己就是执行者(与 --serve/--stop/--status 同理),没有子进程可等")
+		fmt.Fprintln(stderr, "怎么办: 去掉 --wait,或写成 winbash --detach --wait -c '…'")
 		return 2
 	}
 
@@ -226,7 +278,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// 空脚本已被上面拦住,不会出现「父进程报成功、子进程在日志里报用法错误」的错位。
 	if detach {
 		return detachRun(script, positional, explicit, jsonOut, freshGiven, sessionGiven,
-			session, endpoint, timeout, idle, stdout, stderr)
+			session, endpoint, timeout, idle, wait.value, stdout, stderr)
 	}
 
 	cwd, err := os.Getwd()
@@ -274,6 +326,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 // 脱离的三件套(Windows):DETACHED_PROCESS(不挂调用方控制台,调用方结束/控制台
 // 关闭都不影响它)、CREATE_NEW_PROCESS_GROUP(独立进程组,不随调用方的 Ctrl+C
 // 连坐)、父进程不 Wait(子进程活过父进程 —— 这正是 --detach 的目的)。
+// 给了 --wait 时前两件不变,第三件改成等它跑完并回传退出码。
 //
 // 输出去向:子进程的 stdout+stderr 都重定向到日志文件。日志名用 CreateTemp 的
 // 随机名(而不是设想中的 winbash-detach-<pid>.log):文件句柄必须在 Start 之前就绪,
@@ -284,18 +337,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 // 透传:子进程拿到「执行脚本」这条路的全部**显式**参数(--json/-j、--fresh、
 // --session、--endpoint、--timeout、--idle、-c 脚本与位置参数);bash 启动选项
 // (-noprofile 之流)不透传 —— 它们在 winbash 里本来就无作用,不传行为完全一致;
-// 也不透传 --detach 自己(子进程不需要,更不能让它再拉一个)。会话名若来自
+// 也不透传 --detach 自己(子进程不需要,更不能让它再拉一个)与 --wait(父进程自己
+// 的开关,子进程不认识它)。会话名若来自
 // WINBASH_SESSION_NAME 环境变量,子进程按同一个环境推导出同一个默认,无需显式传。
 //
 // stdin 给空(NUL 设备):脱离进程没有调用方的 stdin 可言,脚本里读 stdin 的命令
 // 立即 EOF,与「请求没有 stdin」的现有语义一致。
 //
 // Start 失败(极罕见:exe 消失、临时目录不可写)时清掉半成品日志并报错返回 1;
-// Start 成功之后的一切(脚本语法错、daemon 不在、退出码非零)都只落在日志里,
-// 父进程的职责就是把 pid 与日志完整路径交出去,然后 exit 0。
+// Start 成功之后的一切(脚本语法错、daemon 不在、退出码非零)在**默认**路径上
+// 都只落在日志里,父进程的职责就是把 pid 与日志完整路径交出去,然后 exit 0。
+//
+// wait 为真(--detach --wait)时父进程改为等子进程跑完,并把子进程的退出码原样
+// 带出去:脚本非零退出、语法错、daemon 起不来都不再被父进程的 exit 0 吞掉。
 func detachRun(script string, positional []string, explicit map[string]bool,
 	jsonOut, freshGiven, sessionGiven bool, session, endpoint string,
-	timeout, idle time.Duration, stdout, stderr io.Writer) int {
+	timeout, idle time.Duration, wait bool, stdout, stderr io.Writer) int {
 	child := []string{"-c", script}
 	if jsonOut {
 		child = append(child, "--json")
@@ -315,6 +372,7 @@ func detachRun(script string, positional []string, explicit map[string]bool,
 	if explicit["idle"] {
 		child = append(child, "--idle", idle.String())
 	}
+	// --wait 绝不进 child:它是父进程自己的开关,子进程不认识它(会 exit 2)。
 	child = append(child, positional...)
 
 	exe, err := os.Executable()
@@ -322,6 +380,8 @@ func detachRun(script string, positional []string, explicit map[string]bool,
 		fmt.Fprintln(stderr, "winbash: --detach 找不到自身可执行文件:", err)
 		return 1
 	}
+	// 先清旧的再建新的:清理失败(目录读不了、文件被占用)一律不影响 --detach 本身。
+	pruneDetachLogs(os.TempDir(), keepDetachLogs)
 	logFile, err := os.CreateTemp(os.TempDir(), "winbash-detach-*.log")
 	if err != nil {
 		fmt.Fprintln(stderr, "winbash: --detach 建不了日志文件:", err)
@@ -342,12 +402,71 @@ func detachRun(script string, positional []string, explicit map[string]bool,
 		return 1
 	}
 	pid := cmd.Process.Pid
-	// 不 Wait:子进程要活过本进程。Release 交还句柄、解除「将来要 Wait」的约定。
-	_ = cmd.Process.Release()
-	_ = logFile.Close() // 子进程持有自己那份重定向句柄,父进程这份立即关掉
-
 	fmt.Fprintf(stdout, "winbash: 已脱离启动,pid=%d,日志: %s\n", pid, logFile.Name())
-	return 0
+
+	if !wait {
+		// 不 Wait:子进程要活过本进程。Release 交还句柄、解除「将来要 Wait」的约定。
+		// 与 cmd.Wait() 互斥 —— --wait 那条路不 Release。
+		_ = cmd.Process.Release()
+		_ = logFile.Close() // 子进程持有自己那份重定向句柄,父进程这份立即关掉
+		return 0
+	}
+
+	waitErr := cmd.Wait()
+	_ = logFile.Close()
+	code := 0
+	if waitErr != nil {
+		var ee *exec.ExitError
+		if errors.As(waitErr, &ee) {
+			code = ee.ExitCode()
+		}
+		// Wait() 返回非 ExitError 的失败、或 ExitCode() 给出非正值时,都没有可用的
+		// 真实码:两种都必须给一个确定的非零码,不能退化成 0(那正是本 issue 要消灭的形态)。
+		if code <= 0 {
+			code = 1
+		}
+	}
+	fmt.Fprintf(stderr, "winbash: --detach --wait: 子进程 pid=%d 已结束,退出码=%d\n", pid, code)
+	return code
+}
+
+// pruneDetachLogs 清掉 dir 下**本工具自己命名**的旧 --detach 日志,只留 mtime 最新的
+// keep 份。
+//
+// 匹配规则刻意收得很紧:名字必须以 `winbash-detach-` 开头、以 `.log` 结尾,且是
+// **普通文件**(目录同名也不碰)。用 ReadDir 逐项比对而不是 filepath.Glob —— 临时
+// 目录路径里若带 `[` 之类的通配字符,Glob 会把它当模式,可能匹配到别的东西。
+//
+// 删不掉的(还在跑的子进程攥着句柄、Windows 不允许删)一律留着,不报错、不重试:
+// 清理是顺手的事,绝不能让它把 --detach 本身变成失败。
+func pruneDetachLogs(dir string, keep int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type logEntry struct {
+		path string
+		mod  time.Time
+	}
+	var logs []logEntry
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, "winbash-detach-") || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		logs = append(logs, logEntry{filepath.Join(dir, name), info.ModTime()})
+	}
+	if len(logs) <= keep {
+		return
+	}
+	sort.Slice(logs, func(i, j int) bool { return logs[i].mod.After(logs[j].mod) })
+	for _, l := range logs[keep:] {
+		_ = os.Remove(l.path)
+	}
 }
 
 // btoi 把 bool 当 0/1 用,给「有几个互斥开关被给了」这种计数用。
