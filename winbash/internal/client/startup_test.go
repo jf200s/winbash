@@ -9,9 +9,11 @@ package client
 // 8 个 daemon」—— 没有崩溃、没有日志,只有原地打转和资源泄漏,回归了极难发现。
 //
 // 构造手法沿用 oneshot_test.go 的假 daemon 与端口文件。能不真 spawn 就不 spawn
-// (测试进程的 os.Executable() 是 winbash.test,不认识 --serve);唯一真跑
-// spawnDaemon 的是 TestEnsureDaemonExceptSpawnsAndWaitsForFreshAddr,那个子进程
-// 会在 flag 解析处立即退出,无副作用。
+// (测试进程的 os.Executable() 是 winbash.test,不认识 --serve);真跑 spawnDaemon 的
+// 有三条 —— TestEnsureDaemonExceptSpawnsAndWaitsForFreshAddr,以及下面
+// TestStartupWaitPollsWithExponentialBackoff 与
+// TestEnsureDaemonExceptResetsBackoffBetweenItsTwoWaits 里走到 spawn 那一圈的用例;
+// 那些子进程都会在 flag 解析处立即退出,无副作用。
 
 import (
 	"net"
@@ -183,6 +185,194 @@ func TestEnsureDaemonExceptDoesNotTrustDeadAddrFromLockHolder(t *testing.T) {
 	// alreadyUp 路径没有锁可放:别人的锁必须原样保留。
 	if _, serr := os.Stat(lockPath); serr != nil {
 		t.Fatalf("alreadyUp 时不该动别人的锁: %v", serr)
+	}
+}
+
+// 下面三条钉的是启动等待的退避序列:2ms → 5ms → 10ms → 20ms,之后一直停在 20ms。
+//
+// 断言不靠墙钟时间(那样既慢又 flaky):把包级 pollSleep 换成**只记录时长、不真睡**
+// 的假 sleep,让三个等待循环各自转满 6 轮,再由假 sleep 把「daemon 已经好了」的
+// 现场补上,让循环以正常路径退出。三条各钉一处 —— 等别的进程放锁(acquireStartLock)、
+// 等锁持有者把新地址写进端口文件(ensureDaemonExcept 的 alreadyUp 分支)、
+// 等自己 spawn 出来的 daemon 覆盖写(同函数的 spawn 之后那一圈)。
+func TestStartupWaitPollsWithExponentialBackoff(t *testing.T) {
+	want := []time.Duration{
+		2 * time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond,
+		20 * time.Millisecond, 20 * time.Millisecond, 20 * time.Millisecond,
+	}
+	assertSeq := func(t *testing.T, got []time.Duration) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("睡了几轮 = %d(%v),期望 %d 轮", len(got), got, len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("第 %d 轮睡了 %v,期望 %v(整条序列 = %v)", i+1, got[i], want[i], got)
+			}
+		}
+	}
+
+	t.Run("等别的进程放锁", func(t *testing.T) {
+		ep := filepath.Join(t.TempDir(), "wb.port")
+		// 「别人」的锁:mtime 是新的,不会被当陈旧锁接管,于是每一轮都走到 sleep。
+		if err := os.WriteFile(startLockPath(ep), []byte("999\n0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var slept []time.Duration
+		orig := pollSleep
+		pollSleep = func(d time.Duration) {
+			slept = append(slept, d)
+			if len(slept) == len(want) {
+				writePortFile(t, ep, "127.0.0.1:62615", "tok")
+			}
+		}
+		t.Cleanup(func() { pollSleep = orig })
+
+		release, alreadyUp, err := acquireStartLock(ep)
+		if err != nil {
+			t.Fatalf("端口文件出现后应当报 alreadyUp: %v", err)
+		}
+		if release != nil || !alreadyUp {
+			t.Fatalf("应当报 alreadyUp 且无锁可放: alreadyUp=%v release!=nil:%v", alreadyUp, release != nil)
+		}
+		assertSeq(t, slept)
+	})
+
+	t.Run("等锁持有者写新地址", func(t *testing.T) {
+		dir := t.TempDir()
+		ep := filepath.Join(dir, "wb.port")
+		dead := deadAddr(t)
+		writePortFile(t, ep, dead, "stale-token")
+		if err := os.WriteFile(startLockPath(ep), []byte("999\n0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		live := liveDaemon(t)
+
+		var slept []time.Duration
+		orig := pollSleep
+		pollSleep = func(d time.Duration) {
+			slept = append(slept, d)
+			if len(slept) == len(want) {
+				if werr := os.WriteFile(ep, []byte(live.addr+"\nfresh-token\n"), 0o600); werr != nil {
+					t.Errorf("模拟持锁者写端口文件: %v", werr)
+				}
+			}
+		}
+		t.Cleanup(func() { pollSleep = orig })
+
+		info, err := ensureDaemonExcept(ep, dead, 0)
+		if err != nil {
+			t.Fatalf("持锁者起好新 daemon 后应当拿到它: %v", err)
+		}
+		if info.addr != live.addr {
+			t.Fatalf("返回的 addr = %q,期望 %q", info.addr, live.addr)
+		}
+		assertSeq(t, slept)
+	})
+
+	t.Run("等自己 spawn 出来的 daemon", func(t *testing.T) {
+		ep := filepath.Join(t.TempDir(), "wb.port")
+		dead := deadAddr(t)
+		writePortFile(t, ep, dead, "stale-token")
+		live := liveDaemon(t)
+
+		var slept []time.Duration
+		orig := pollSleep
+		pollSleep = func(d time.Duration) {
+			slept = append(slept, d)
+			if len(slept) == len(want) {
+				if werr := os.WriteFile(ep, []byte(live.addr+"\nfresh-token\n"), 0o600); werr != nil {
+					t.Errorf("模拟新 daemon 覆盖写端口文件: %v", werr)
+				}
+			}
+		}
+		t.Cleanup(func() { pollSleep = orig })
+
+		info, err := ensureDaemonExcept(ep, dead, 0)
+		if err != nil {
+			t.Fatalf("新地址出现后应当返回它: %v", err)
+		}
+		if info.addr != live.addr {
+			t.Fatalf("返回的 addr = %q,期望 %q", info.addr, live.addr)
+		}
+		assertSeq(t, slept)
+	})
+}
+
+// holderWait 跨外层迭代累积、spawnWait 每轮重置 —— 把这两个方向一起钉住。
+//
+// 构造:先让 alreadyUp 分支转满 5 轮(holderWait 已经走到封顶的 20ms),第 5 轮睡完
+// 把「别人」的锁删掉 —— 于是下一次外层迭代抢到锁、走进 spawn 之后那一圈。那一圈必须
+// **从头**退避:第 6 次 sleep 是 2ms。若它复用了 holderWait,量到的会是 20ms(已封顶),
+// 也就是三处共用一个退避器 —— 那正是这条要挡的退化。
+func TestEnsureDaemonExceptResetsBackoffBetweenItsTwoWaits(t *testing.T) {
+	dir := t.TempDir()
+	ep := filepath.Join(dir, "wb.port")
+	dead := deadAddr(t)
+	writePortFile(t, ep, dead, "stale-token")
+	lockPath := startLockPath(ep)
+	if err := os.WriteFile(lockPath, []byte("999\n0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live := liveDaemon(t)
+
+	const holderRounds = 5
+	want := []time.Duration{
+		2 * time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond,
+		20 * time.Millisecond, 20 * time.Millisecond, // holderWait:跨外层迭代累积到封顶
+		2 * time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond, // spawnWait:从头再来
+	}
+
+	var slept []time.Duration
+	orig := pollSleep
+	pollSleep = func(d time.Duration) {
+		slept = append(slept, d)
+		switch len(slept) {
+		case holderRounds:
+			// 「别人」放锁:下一轮外层迭代就能抢到锁,走进 spawn 之后那一圈。
+			if rerr := os.Remove(lockPath); rerr != nil {
+				t.Errorf("删掉别人的锁: %v", rerr)
+			}
+		case len(want):
+			if werr := os.WriteFile(ep, []byte(live.addr+"\nfresh-token\n"), 0o600); werr != nil {
+				t.Errorf("模拟新 daemon 覆盖写端口文件: %v", werr)
+			}
+		}
+	}
+	t.Cleanup(func() { pollSleep = orig })
+
+	info, err := ensureDaemonExcept(ep, dead, 0)
+	if err != nil {
+		t.Fatalf("新地址出现后应当返回它: %v", err)
+	}
+	if info.addr != live.addr {
+		t.Fatalf("返回的 addr = %q,期望 %q", info.addr, live.addr)
+	}
+	if len(slept) != len(want) {
+		t.Fatalf("睡了几轮 = %d(%v),期望 %d 轮", len(slept), slept, len(want))
+	}
+	for i := range want {
+		if slept[i] != want[i] {
+			t.Fatalf("第 %d 轮睡了 %v,期望 %v(整条序列 = %v)", i+1, slept[i], want[i], slept)
+		}
+	}
+}
+
+// pollSleep 是三处等待循环唯一的「别忙等」保证:默认绑定必须真的睡。
+//
+// 上面几条测试都把 pollSleep 换成了假实现,恰好把默认绑定本身漏掉 —— 一旦有人把
+// client.go:37 改成空转(或把它接到别的东西上),三处循环就退化成 ensureDaemonExcept
+// 注释里明写要防的纯忙等,而没有一条测试会红。
+//
+// 只断言下界:机器负载只会让 sleep 更久,不会让这条假红。
+func TestPollSleepDefaultActuallySleeps(t *testing.T) {
+	const d = 50 * time.Millisecond
+	start := time.Now()
+	pollSleep(d)
+	if elapsed := time.Since(start); elapsed < d {
+		t.Fatalf("pollSleep(%v) 只花了 %v —— 默认绑定不是 time.Sleep,"+
+			"三处启动等待会退化成纯忙等", d, elapsed)
 	}
 }
 

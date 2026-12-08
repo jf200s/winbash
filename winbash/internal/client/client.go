@@ -21,9 +21,36 @@ import (
 const (
 	dialTimeout    = 3 * time.Second
 	startupBudget  = 20 * time.Second
-	pollInterval   = 20 * time.Millisecond
 	createNoWindow = 0x08000000 // CREATE_NO_WINDOW
 )
+
+// startupPollSteps 是启动等待的退避序列:2ms → 5ms → 10ms → 20ms,之后一直停在 20ms。
+//
+// 固定 20ms 吃亏在冷启动:daemon 正常起来只要几毫秒,第一轮就把 20ms 白等掉了。
+// 封顶仍取原来的 20ms —— 退避只能让等待更短,不能比改之前更慢。
+var startupPollSteps = [...]time.Duration{
+	2 * time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond,
+}
+
+// pollSleep 是启动等待里的那一次 sleep。做成包级变量是为了让测试能把「每一轮等了
+// 多久」整个序列观测下来 —— 靠墙钟时间断言退避既慢又 flaky。
+var pollSleep = time.Sleep
+
+// startupBackoff 按 startupPollSteps 给出每一轮该睡多久。
+//
+// 每个等待循环各建一个实例、互不共享进度:等别的进程放锁、等锁持有者写新地址、
+// 等自己 spawn 出来的 daemon 覆盖写,三件事等的不是同一个对象,前一个循环的
+// 进度不该带进后一个。
+type startupBackoff struct{ i int }
+
+func (b *startupBackoff) next() time.Duration {
+	d := startupPollSteps[len(startupPollSteps)-1]
+	if b.i < len(startupPollSteps) {
+		d = startupPollSteps[b.i]
+	}
+	b.i++
+	return d
+}
 
 // endpointInfo 是端口文件的内容:daemon 地址 + 鉴权 token。
 //
@@ -740,6 +767,7 @@ func ensureDaemonExcept(endpoint, deadAddr string, idle time.Duration) (endpoint
 	// (持锁者同样删不掉那个残留文件,甚至持锁者就是修复前的老版本)。那种时候
 	// 信任它就是原样回到缺陷里,所以不返回、重抢锁,直到我们自己拿到锁去 spawn。
 	deadline := time.Now().Add(startupBudget)
+	var holderWait startupBackoff
 	for {
 		release, alreadyUp, err := acquireStartLock(endpoint)
 		if err != nil {
@@ -762,7 +790,7 @@ func ensureDaemonExcept(endpoint, deadAddr string, idle time.Duration) (endpoint
 					"client: daemon 在 %s 内没有起来:端口文件 %s 仍指向连不上的 %s。"+
 						"若确实没有别的 winbash 在跑,删掉这个端口文件再试", startupBudget, endpoint, deadAddr)
 			}
-			time.Sleep(pollInterval)
+			pollSleep(holderWait.next())
 			continue
 		}
 
@@ -780,12 +808,13 @@ func ensureDaemonExcept(endpoint, deadAddr string, idle time.Duration) (endpoint
 		// 新 daemon 的 os.WriteFile 会**覆盖写**那个删不掉的残留文件(ACL 里的 W 还在),
 		// 所以下面等的不是"文件出现",而是"文件里出现一个不是 deadAddr 的地址"。
 		spawnDeadline := time.Now().Add(startupBudget)
+		var spawnWait startupBackoff
 		for time.Now().Before(spawnDeadline) {
 			if info, rerr := readEndpoint(endpoint); trustEndpoint(info, rerr, deadAddr) {
 				release()
 				return info, nil
 			}
-			time.Sleep(pollInterval)
+			pollSleep(spawnWait.next())
 		}
 		release()
 		return endpointInfo{}, fmt.Errorf("client: daemon 在 %s 内没有起来", startupBudget)
@@ -829,6 +858,7 @@ const staleLockBudget = startupBudget + 10*time.Second
 func acquireStartLock(endpoint string) (release func(), alreadyUp bool, err error) {
 	path := startLockPath(endpoint)
 	deadline := time.Now().Add(startupBudget)
+	var lockWait startupBackoff
 	for {
 		f, oerr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if oerr == nil {
@@ -874,7 +904,7 @@ func acquireStartLock(endpoint string) (release func(), alreadyUp bool, err erro
 				"client: 等其它 winbash 进程拉起 daemon 超时(%s);锁文件 %s 仍在。"+
 					"若确实没有别的 winbash 在跑,删掉这个锁文件再试", startupBudget, path)
 		}
-		time.Sleep(pollInterval)
+		pollSleep(lockWait.next())
 	}
 }
 
