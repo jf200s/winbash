@@ -186,6 +186,118 @@ func TestEnsureDaemonExceptDoesNotTrustDeadAddrFromLockHolder(t *testing.T) {
 	}
 }
 
+// 下面三条钉的是启动等待的退避序列:2ms → 5ms → 10ms → 20ms,之后一直停在 20ms。
+//
+// 断言不靠墙钟时间(那样既慢又 flaky):把包级 pollSleep 换成**只记录时长、不真睡**
+// 的假 sleep,让三个等待循环各自转满 6 轮,再由假 sleep 把「daemon 已经好了」的
+// 现场补上,让循环以正常路径退出。三条各钉一处 —— 等别的进程放锁(acquireStartLock)、
+// 等锁持有者把新地址写进端口文件(ensureDaemonExcept 的 alreadyUp 分支)、
+// 等自己 spawn 出来的 daemon 覆盖写(同函数的 spawn 之后那一圈)。
+func TestStartupWaitPollsWithExponentialBackoff(t *testing.T) {
+	want := []time.Duration{
+		2 * time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond,
+		20 * time.Millisecond, 20 * time.Millisecond, 20 * time.Millisecond,
+	}
+	assertSeq := func(t *testing.T, got []time.Duration) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("睡了几轮 = %d(%v),期望 %d 轮", len(got), got, len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("第 %d 轮睡了 %v,期望 %v(整条序列 = %v)", i+1, got[i], want[i], got)
+			}
+		}
+	}
+
+	t.Run("等别的进程放锁", func(t *testing.T) {
+		ep := filepath.Join(t.TempDir(), "wb.port")
+		// 「别人」的锁:mtime 是新的,不会被当陈旧锁接管,于是每一轮都走到 sleep。
+		if err := os.WriteFile(startLockPath(ep), []byte("999\n0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var slept []time.Duration
+		orig := pollSleep
+		pollSleep = func(d time.Duration) {
+			slept = append(slept, d)
+			if len(slept) == len(want) {
+				writePortFile(t, ep, "127.0.0.1:62615", "tok")
+			}
+		}
+		t.Cleanup(func() { pollSleep = orig })
+
+		release, alreadyUp, err := acquireStartLock(ep)
+		if err != nil {
+			t.Fatalf("端口文件出现后应当报 alreadyUp: %v", err)
+		}
+		if release != nil || !alreadyUp {
+			t.Fatalf("应当报 alreadyUp 且无锁可放: alreadyUp=%v release!=nil:%v", alreadyUp, release != nil)
+		}
+		assertSeq(t, slept)
+	})
+
+	t.Run("等锁持有者写新地址", func(t *testing.T) {
+		dir := t.TempDir()
+		ep := filepath.Join(dir, "wb.port")
+		dead := deadAddr(t)
+		writePortFile(t, ep, dead, "stale-token")
+		if err := os.WriteFile(startLockPath(ep), []byte("999\n0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		live := liveDaemon(t)
+
+		var slept []time.Duration
+		orig := pollSleep
+		pollSleep = func(d time.Duration) {
+			slept = append(slept, d)
+			if len(slept) == len(want) {
+				if werr := os.WriteFile(ep, []byte(live.addr+"\nfresh-token\n"), 0o600); werr != nil {
+					t.Errorf("模拟持锁者写端口文件: %v", werr)
+				}
+			}
+		}
+		t.Cleanup(func() { pollSleep = orig })
+
+		info, err := ensureDaemonExcept(ep, dead, 0)
+		if err != nil {
+			t.Fatalf("持锁者起好新 daemon 后应当拿到它: %v", err)
+		}
+		if info.addr != live.addr {
+			t.Fatalf("返回的 addr = %q,期望 %q", info.addr, live.addr)
+		}
+		assertSeq(t, slept)
+	})
+
+	t.Run("等自己 spawn 出来的 daemon", func(t *testing.T) {
+		ep := filepath.Join(t.TempDir(), "wb.port")
+		dead := deadAddr(t)
+		writePortFile(t, ep, dead, "stale-token")
+		live := liveDaemon(t)
+
+		var slept []time.Duration
+		orig := pollSleep
+		pollSleep = func(d time.Duration) {
+			slept = append(slept, d)
+			if len(slept) == len(want) {
+				if werr := os.WriteFile(ep, []byte(live.addr+"\nfresh-token\n"), 0o600); werr != nil {
+					t.Errorf("模拟新 daemon 覆盖写端口文件: %v", werr)
+				}
+			}
+		}
+		t.Cleanup(func() { pollSleep = orig })
+
+		info, err := ensureDaemonExcept(ep, dead, 0)
+		if err != nil {
+			t.Fatalf("新地址出现后应当返回它: %v", err)
+		}
+		if info.addr != live.addr {
+			t.Fatalf("返回的 addr = %q,期望 %q", info.addr, live.addr)
+		}
+		assertSeq(t, slept)
+	})
+}
+
 // 抢到锁、重读仍不信(还是死地址)→ 真的去 spawn,然后等的是「端口文件里出现
 // 非 deadAddr 的地址」,等到了就放锁返回。
 //
