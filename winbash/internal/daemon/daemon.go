@@ -144,11 +144,44 @@ func Serve(endpoint string, idleTimeout, readTimeout time.Duration) error {
 
 	// 端口文件两行:地址 + token。写在一起是因为它们必须同时生效 ——
 	// 只发一个地址,就是修之前那个「任意本机进程都能借 daemon 身份执行命令」的洞。
+	//
+	// 顺序必须是「先建空文件 → 收紧 ACL → 再写地址与 token」:
+	// os.WriteFile 的 0o600 在 Windows 上不起作用,若先写内容再收紧,磁盘上会存在
+	// 一个「token 已写、ACL 仍带沙箱组 (M)」的窗口,同机低权限进程能读到 token。
+	// 中间的空文件对 client 无害 —— readEndpoint 对空文件直接报错,不会误信。
+	//
+	// 收紧失败(含拿不到 USERNAME、构造不出 icacls 授权参数)时拒绝启动:
+	// 那样启动的 daemon 会把 token 暴露给同机其他账户,不如不跑。空文件一并删掉,
+	// 不留「指向不存在的 daemon」的端口文件。
+	f, err := os.OpenFile(endpoint, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("daemon: 创建端口文件失败: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(endpoint)
+		return fmt.Errorf("daemon: 创建端口文件失败: %w", err)
+	}
+	if err := restrictEndpointFile(endpoint); err != nil {
+		if rmErr := os.Remove(endpoint); rmErr != nil {
+			return fmt.Errorf("daemon: %w; 删除刚创建的端口文件也失败(%v),文件仍在 %s,daemon 拒绝启动", err, rmErr, endpoint)
+		}
+		return fmt.Errorf("daemon: %w; 已删除刚创建的端口文件 %s,daemon 拒绝启动", err, endpoint)
+	}
 	if err := os.WriteFile(endpoint, []byte(ln.Addr().String()+"\n"+token+"\n"), 0o600); err != nil {
+		_ = os.Remove(endpoint)
 		return fmt.Errorf("daemon: 写端口文件失败: %w", err)
 	}
+	// 写 token 用的是**重新打开**的句柄(前面收紧 ACL 时那个 f 已经关了)。
+	// 覆盖写本身不改 ACL,但「收紧」与「重开」之间理论上仍有被替换/重开的缝 ——
+	// 再收紧一次把它封死:此刻文件里已经是 token,绝不能让它停在未收紧的 ACL 上。
+	// 失败处理与第一次收紧一致:删除文件、拒绝启动,不留含 token 的残留。
+	if err := restrictEndpointFile(endpoint); err != nil {
+		if rmErr := os.Remove(endpoint); rmErr != nil {
+			return fmt.Errorf("daemon: %w; 删除端口文件也失败(%v),文件仍在 %s 且含 token,请手工删除;daemon 拒绝启动", err, rmErr, endpoint)
+		}
+		return fmt.Errorf("daemon: %w; 已删除含 token 的端口文件 %s,daemon 拒绝启动", err, endpoint)
+	}
 	defer removeIfOwned(endpoint, ln.Addr().String())
-	restrictEndpointFile(endpoint)
 
 	stopCtx, stopStop := context.WithCancel(context.Background())
 	now := time.Now()
@@ -1000,7 +1033,7 @@ func tokenOK(got, want string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
-// restrictEndpointFile 把端口文件的权限收到只有当前用户。
+// restrictEndpointFile 把端口文件的权限收到只有当前用户,失败时返回 error。
 //
 // 为什么必须做:os.WriteFile 的 0o600 在 Windows 上**不起作用**(Go 只处理只读位),
 // 实测文件的 ACL 里带着 `CodexSandboxUsers:(I)(M)` 这类条目 —— 低权限的沙箱进程因此
@@ -1008,12 +1041,14 @@ func tokenOK(got, want string) bool {
 //
 // 用 icacls 而不是 Go 的 API:设 DACL 要走 golang.org/x/sys/windows,而它现在是
 // **间接**依赖,提成直接依赖就破坏「唯一直接依赖 mvdan/sh」这条约束。icacls 是系统
-// 自带的,代价是它可能因本地化或权限失败 —— 那种情况只警告、不改成败:
-// daemon 照样能用、token 照样在,只是这层加固没生效,而使用者有权知道。
-func restrictEndpointFile(endpoint string) {
+// 自带的,代价是它可能因本地化或权限失败 —— 那种情况现在**拒绝启动**(见 Serve):
+// 收紧不了 ACL 就意味着 token 可能被同机低权限进程读到,比起"带着暴露窗口继续跑",
+// 让调用方看到一条点名原因的错误更符合本项目「不静默做错事」的底线。
+func restrictEndpointFile(endpoint string) error {
 	user := os.Getenv("USERNAME")
 	if user == "" {
-		return
+		return fmt.Errorf("无法收紧端口文件权限: 环境变量 USERNAME 为空,构造不出 icacls 授权参数;" +
+			"请在设置了 USERNAME 的环境里启动 daemon(必要时手工设置该变量)")
 	}
 	// /inheritance:r 去掉从父目录继承来的 ACE(沙箱组的权限正是这么来的),
 	// /grant:r 只给当前用户读写删。
@@ -1028,9 +1063,11 @@ func restrictEndpointFile(endpoint string) {
 	cmd := exec.Command("icacls", endpoint, "/inheritance:r", "/grant:r", user+":(R,W,D)")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	if out, err := cmd.CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "winbash: 警告: 收紧端口文件权限失败(%v): %s\n",
+		return fmt.Errorf("无法收紧端口文件权限(icacls 失败: %v): %s;"+
+			"请确认当前用户能执行 icacls、端口文件所在目录可写,然后重试",
 			err, strings.TrimSpace(string(out)))
 	}
+	return nil
 }
 
 // shellQuote 把一段文本变成安全的单引号 shell 字面量。

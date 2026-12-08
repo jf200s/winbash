@@ -3,6 +3,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +24,25 @@ import (
 //
 // 测试对自身环境的要求要自己声明,不能靠"你恰好在 Git Bash 里跑"。
 func TestMain(m *testing.M) {
+	// 假 icacls 模式:测试把本测试二进制复制成 <tmp>/icacls.exe 并置于 PATH 最前,
+	// 用 WINBASH_TEST_ICACLS_LOG 指定"记录文件"。被 Serve 调起时,这里先把**此刻**
+	// 端口文件(第一个参数)的内容原样记下来,再像真实的失败 icacls 那样 exit 1。
+	// 这样 TestServeRestrictsBeforeWritingToken 能证明收紧发生时 token 还没落盘。
+	//
+	// 用测试二进制冒充外部命令,是为了不依赖真实的 icacls 行为、也不用在测试里
+	// 现编一个 exe;复制正在运行的 exe 是允许的(读共享)。
+	if logPath := os.Getenv("WINBASH_TEST_ICACLS_LOG"); logPath != "" {
+		content := []byte("<fake-icacls: no endpoint argument>")
+		if len(os.Args) > 1 {
+			if b, err := os.ReadFile(os.Args[1]); err == nil {
+				content = b
+			} else {
+				content = []byte("<fake-icacls: read failed: " + err.Error() + ">")
+			}
+		}
+		_ = os.WriteFile(logPath, content, 0o600)
+		os.Exit(1)
+	}
 	_ = os.Unsetenv(shell.EnvNested)
 	os.Exit(m.Run())
 }
@@ -36,8 +56,19 @@ func waitForEndpoint(t *testing.T, ep string, budget time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(ep); err == nil {
-			return
+		// 不能只看"文件存在":Serve 现在**先建空文件 → 收紧 ACL → 再写内容**,
+		// 空文件那个中间态是刻意保留的(readEndpoint 对空文件报错,client 会重试)。
+		// 收紧 ACL 要跑 icacls 子进程,窗口有几十毫秒,只等文件出现会让调用方
+		// 读到空内容("端口文件里没有地址")。
+		//
+		// 判据与 guard_test.go 的 readEndpointFile 对齐:第一行 trim 后非空,
+		// 且至少两行(地址 + token)。只判"有换行"会放行一个内容为 "\n" 的文件,
+		// 那样 rawRequest 会拿空 addr 去 dial —— 测出来的失败指向 remote,不好查。
+		if b, err := os.ReadFile(ep); err == nil {
+			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+			if len(lines) >= 2 && strings.TrimSpace(lines[0]) != "" {
+				return
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
