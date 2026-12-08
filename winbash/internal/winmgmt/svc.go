@@ -54,9 +54,9 @@ func svcList(ctx context.Context, conn *pwsh.Conn, argv []string, jsonOut bool, 
 			}
 			sawFilter = a
 			if a == "--running" {
-				filter = " | Where-Object { " + svcStatusExpr + " -eq 'Running' }"
+				filter = svcRunningFilter
 			} else {
-				filter = " | Where-Object { " + svcStatusExpr + " -eq 'Stopped' }"
+				filter = svcStoppedFilter
 			}
 		case "--header":
 			withHeader = true
@@ -150,6 +150,11 @@ func svcControl(ctx context.Context, conn *pwsh.Conn, action string, argv []stri
 const (
 	svcStatusExpr    = "$(if ($null -eq $_.Status) { 'Unknown' } else { $_.Status.ToString() })"
 	svcStartTypeExpr = "$(if ($null -eq $_.StartType) { 'Unknown' } else { $_.StartType.ToString() })"
+
+	// 过滤脚本提成常量，让 svcList 与测试共用**同一份**字符串——测试自己拼一遍
+	// 等于复制一份会漂移的副本，生产改了测试照样绿。
+	svcRunningFilter = " | Where-Object { " + svcStatusExpr + " -eq 'Running' }"
+	svcStoppedFilter = " | Where-Object { " + svcStatusExpr + " -eq 'Stopped' }"
 )
 
 // svcProjection 是把服务对象压成三列的固定投影。
