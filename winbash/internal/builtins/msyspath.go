@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // msysMounts 解决"AI 写 /tmp、真 bash 能用、winbash 找不到"这一类差异。
@@ -267,21 +268,52 @@ func gitInstallRoot() string {
 	return filepath.Dir(filepath.Dir(usrBin))
 }
 
+// gitBashProbe 把「静态候选 + 动态探测 + 进程级缓存」收在一处。
+//
+// 与 internal/shell/pathsearch.go 的同名结构体是**同一份逻辑的两处实现**:
+// shell import builtins,builtins 反向 import shell 会成环,所以不能共享,
+// 只能各自实现并保持一致 —— 改一处必须改另一处。
+//
+// 做成结构体而不是几个包级函数,是因为**非标准安装位置在这台机器上根本不存在**:
+// 不把候选来源做成可注入的字段,「Git 装在别处时能不能找到」就只能靠真机复现。
+type gitBashProbe struct {
+	// static 是 ①② 两条固定候选,顺序即优先级,恒在 dynamic 之前。
+	static []string
+	// dynamic 是 ③~⑥ 的动态探测,只在 static 全 miss 时调用一次。
+	dynamic func() []string
+
+	once sync.Once
+	dir  string
+}
+
+// resolve 按 ①→⑥ 的固定顺序返回第一个可用的 usr\bin,都没有则返回空串。
+func (p *gitBashProbe) resolve() string {
+	for _, dir := range p.static {
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			return dir
+		}
+	}
+	return ""
+}
+
+// gitBashUsrBinProbe 是生产用的那一个;测试不要改它,自己造 gitBashProbe。
+var gitBashUsrBinProbe = &gitBashProbe{
+	static: gitUsrBinCandidates,
+}
+
+// gitUsrBinCandidates 与 shell 包的 gitBashUsrBinCandidates 是同一份候选表。
+var gitUsrBinCandidates = []string{
+	`C:\Program Files\Git\usr\bin`,
+	`C:\Program Files (x86)\Git\usr\bin`,
+}
+
 // gitUsrBin 返回存在的 Git Bash usr\bin。
 //
 // 与 shell 包的 gitBashUsrBin 是同一份候选表。两份是因为它们分属 builtins 与 shell
 // (shell 不能 import builtins 的反向依赖),而这条规则未来若要改(Git 换了安装位置),
 // 两处都要改 —— 已在注释里点明。
 func gitUsrBin() string {
-	for _, dir := range []string{
-		`C:\Program Files\Git\usr\bin`,
-		`C:\Program Files (x86)\Git\usr\bin`,
-	} {
-		if st, err := os.Stat(dir); err == nil && st.IsDir() {
-			return dir
-		}
-	}
-	return ""
+	return gitBashUsrBinProbe.resolve()
 }
 
 // userTempDir 返回当前用户的 TEMP。

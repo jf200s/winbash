@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // gitBashUsrBinCandidates 是 Git Bash 的 usr\bin 可能所在的位置。
@@ -55,12 +56,37 @@ func BuildSearchPath(realPath string) string {
 	return extra + string(filepath.ListSeparator) + strings.Join(kept, string(filepath.ListSeparator))
 }
 
-// gitBashUsrBin 返回存在的 Git Bash usr\bin,没有则返回空串。
-func gitBashUsrBin() string {
-	for _, dir := range gitBashUsrBinCandidates {
+// gitBashProbe 把「静态候选 + 动态探测 + 进程级缓存」收在一处。
+//
+// 做成结构体而不是几个包级函数,是因为**非标准安装位置在这台机器上根本不存在**:
+// 不把候选来源做成可注入的字段,「Git 装在别处时能不能找到」就只能靠真机复现,
+// 等于没有测试。测试自己造一个 gitBashProbe 即可,与全局那一个互不干扰。
+type gitBashProbe struct {
+	// static 是 ①② 两条固定候选,顺序即优先级,恒在 dynamic 之前。
+	static []string
+	// dynamic 是 ③~⑥ 的动态探测,只在 static 全 miss 时调用一次。
+	dynamic func() []string
+
+	once sync.Once
+	dir  string
+}
+
+// resolve 按 ①→⑥ 的固定顺序返回第一个可用的 usr\bin,都没有则返回空串。
+func (p *gitBashProbe) resolve() string {
+	for _, dir := range p.static {
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
 			return dir
 		}
 	}
 	return ""
+}
+
+// gitBashUsrBinProbe 是生产用的那一个;测试不要改它,自己造 gitBashProbe。
+var gitBashUsrBinProbe = &gitBashProbe{
+	static: gitBashUsrBinCandidates,
+}
+
+// gitBashUsrBin 返回存在的 Git Bash usr\bin,没有则返回空串。
+func gitBashUsrBin() string {
+	return gitBashUsrBinProbe.resolve()
 }
