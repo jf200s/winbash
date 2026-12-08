@@ -66,7 +66,10 @@ func BuildSearchPath(realPath string) string {
 	return extra + string(filepath.ListSeparator) + strings.Join(kept, string(filepath.ListSeparator))
 }
 
-// gitBashProbe 把「静态候选 + 动态探测 + 进程级缓存」收在一处。
+// gitBashProbe 把「静态候选 + 动态探测 + 缓存」收在一处。
+//
+// 缓存粒度:**每个包各缓存一次,一个进程里最多跑两遍**(shell 与 builtins 各有一份
+// 实现,反向 import 会成环,共享不了)—— 所以注释里不写「进程内只跑一次」。
 //
 // 做成结构体而不是几个包级函数,是因为**非标准安装位置在这台机器上根本不存在**:
 // 不把候选来源做成可注入的字段,「Git 装在别处时能不能找到」就只能靠真机复现,
@@ -74,7 +77,7 @@ func BuildSearchPath(realPath string) string {
 type gitBashProbe struct {
 	// static 是 ①② 两条固定候选,顺序即优先级,恒在 dynamic 之前。
 	static []string
-	// dynamic 是 ③~⑥ 的动态探测,只在 static 全 miss 时调用一次。
+	// dynamic 是 ③~⑥ 的动态探测,只在 static 全 miss 时调用。
 	dynamic func() []string
 
 	once sync.Once
@@ -83,9 +86,13 @@ type gitBashProbe struct {
 
 // resolve 按 ①→⑥ 的固定顺序返回第一个可用的 usr\bin,都没有则返回空串。
 //
-// ①② 是 static,恒在最前;③~⑥ 是 dynamic,**只在 static 全 miss 时跑,且进程内
-// 只跑一次**(once)。缓存是硬要求:BuildSearchPath 每条外部命令都可能走到这里,
-// 而 dynamic 要起子进程。
+// ①② 是 static,恒在最前;③~⑥ 是 dynamic,**只在 static 全 miss 时跑**,结果由
+// once 缓存 —— **每个包各缓存一次,一个进程里最多跑两遍**。
+//
+// 为什么要缓存:BuildSearchPath 本身不常跑(会话初始化一次,之后只在 `export PATH`
+// 真的改了值时才重派生,见 shell.go 的 syncSearchPath),但它一旦跑就要付一次
+// dynamic 的子进程钱(③ 两次 `reg query` + ④ `where` + ⑤ `git --exec-path`),
+// 而这四条命令的结果与 PATH 无关,重跑一遍纯属浪费。
 //
 // 缓存的是「Git 装在哪」,不是「PATH 长什么样」—— 会话里 `export PATH` 只影响
 // BuildSearchPath 的拼接,不影响 Git 的安装位置,所以不需要跟着 PATH 重新探测。
@@ -159,10 +166,11 @@ func gitBashUsrBinDynamicCandidates() []string {
 
 // maxAncestors 是从 git.exe / exec-path 往上回溯的层数上限。
 //
-// 本机实测两种形态都要回溯两到三层:`where git` 的第一条是
-// `C:\Program Files\Git\ucrt64\bin\git.exe`(回溯 2 层才到安装根),
-// `git --exec-path` 给的是 `C:/Program Files/Git/ucrt64/libexec/git-core`(3 层)。
-const maxAncestors = 4
+// 本机实测两种形态:`where git` 的第一条 `C:\Program Files\Git\ucrt64\bin\git.exe`
+// 要到**第 3 个**候选才碰到安装根,`git --exec-path` 的
+// `C:/Program Files/Git/ucrt64/libexec/git-core` 要到**第 4 个**。上限取 5,
+// 两种形态各留一格。
+const maxAncestors = 5
 
 // usrBinUnderAncestors 从 dir 往上列出 `<祖先>\usr\bin`,回溯 maxAncestors 层或到盘根为止。
 func usrBinUnderAncestors(dir string) []string {
@@ -254,8 +262,8 @@ func scoopWingetUsrBins() []string {
 	return out
 }
 
-// gitBashProbeTimeout 是单条探测命令的预算。探测链在进程内只跑一次,但它一旦卡住
-// 就等于第一条外部命令卡住,所以给一个上限。
+// gitBashProbeTimeout 是单条探测命令的预算。探测链每个包各跑一次(一个进程里最多
+// 两遍),但它一旦卡住就等于会话初始化卡住,所以给一个上限。
 const gitBashProbeTimeout = 5 * time.Second
 
 // createNoWindow 是 CREATE_NO_WINDOW(与 internal/daemon、internal/client 同值)。
@@ -263,9 +271,14 @@ const createNoWindow = 0x08000000
 
 // probeOutput 跑一条探测命令并返回 stdout。
 //
-// **任何**失败(命令不存在 / 非零退出 / 超时)都返回空串:探测链只负责「多给几个
-// 候选」,失败必须静默跳过 —— 不得报错、不得让 BuildSearchPath 失败。
-func probeOutput(name string, args ...string) string {
+// 做成包级 var 而不是 func,是为了让测试能把它换成一张「命令 → 输出」的表,
+// 从而在不依赖本机装没装 Git 的前提下断言**整条探测链的候选序列**(见
+// pathsearch_probe_test.go 的 TestGitBashUsrBinDynamicCandidatesSequence)。
+// 生产行为与写成 func 时完全一致。
+//
+// **任何**失败(命令不存在 / 非零退出 / 超时 / 输出解析不出来)都返回空串:探测链只
+// 负责「多给几个候选」,失败必须静默跳过 —— 不得报错、不得让 BuildSearchPath 失败。
+var probeOutput = func(name string, args ...string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), gitBashProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)

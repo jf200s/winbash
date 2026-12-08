@@ -83,8 +83,9 @@ func TestGitBashProbeSkipsUnusableDynamicCandidates(t *testing.T) {
 	}
 }
 
-// 慢路径必须**进程级缓存**:BuildSearchPath 每条外部命令都可能调用,
-// 探测失败一次(命令不存在 / 非零退出 / 输出解析不出来)也不该让之后的调用再付一次子进程的钱。
+// 慢路径必须缓存(粒度:每个包各一次,一个进程里最多跑两遍):
+// 探测失败一次(命令不存在 / 非零退出 / 超时 / 输出解析不出来)之后,之后的调用
+// 不该再付一次子进程的钱。
 func TestGitBashProbeCachesDynamicProbe(t *testing.T) {
 	want := fakeUsrBin(t, true)
 	calls := 0
@@ -187,8 +188,8 @@ func TestParseExecPathOutput(t *testing.T) {
 	}
 }
 
-// 回溯层数是按本机两种形态定的:`where git` 第一条要回溯 2 层,
-// `git --exec-path` 要回溯 3 层才到安装根 —— 上限 4 层留一格余量。
+// 回溯层数是按本机两种形态定的:`where git` 第一条要到第 3 个候选才碰到安装根,
+// `git --exec-path` 要到第 4 个 —— 上限取 5,两种形态各留一格。
 func TestUsrBinUnderAncestors(t *testing.T) {
 	got := usrBinUnderAncestors(`C:\Program Files\Git\ucrt64\bin`)
 	want := []string{
@@ -196,6 +197,7 @@ func TestUsrBinUnderAncestors(t *testing.T) {
 		`C:\Program Files\Git\ucrt64\usr\bin`,
 		`C:\Program Files\Git\usr\bin`,
 		`C:\Program Files\usr\bin`,
+		`C:\usr\bin`,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("回溯层数不对:got=%q want=%q", got, want)
@@ -206,9 +208,9 @@ func TestUsrBinUnderAncestors(t *testing.T) {
 		}
 	}
 
-	// exec-path 形态:安装根落在第 4 层(下标 3),仍在上限之内。
+	// exec-path 形态:安装根落在第 4 个候选(下标 3)。
 	got = usrBinUnderAncestors(`C:/Program Files/Git/ucrt64/libexec/git-core`)
-	if len(got) != 4 || got[3] != `C:\Program Files\Git\usr\bin` {
+	if len(got) != 5 || got[3] != `C:\Program Files\Git\usr\bin` {
 		t.Fatalf("exec-path 形态应回溯到安装根:got=%q", got)
 	}
 
@@ -238,4 +240,195 @@ func TestDynamicChainFindsUsrBinOnThisMachine(t *testing.T) {
 		t.Fatalf("探测链交出的目录不可用:got=%q", got)
 	}
 	t.Logf("动态探测链命中: %s", got)
+}
+
+// ---- 探测链的**组成与顺序** ----
+//
+// 上一轮评审的实测结论:把 ⑤ `git --exec-path` 与 ⑥ Scoop/Winget 整条删掉,门禁仍然
+// 全绿 —— 因为没有任何测试断言「链上到底有哪些候选、顺序是什么」。这条表驱动测试
+// 就是补那个洞:注入 probeOutput,一条子进程都不起,断言 gitBashUsrBinDynamicCandidates()
+// 交出的**完整序列**。
+//
+// 删掉 ⑤、删掉 ⑥、对调 ④⑤ 三种退化都必须让它变红(变异验证见交付报告)。
+
+// probeCmdKey 把一条探测命令拼成表里的键。
+func probeCmdKey(name string, args []string) string {
+	return name + " " + strings.Join(args, " ")
+}
+
+// stubProbeOutput 用「命令 → stdout」的表替换 probeOutput,测试结束后还原。
+func stubProbeOutput(t *testing.T, table map[string]string) {
+	t.Helper()
+	old := probeOutput
+	t.Cleanup(func() { probeOutput = old })
+	probeOutput = func(name string, args ...string) string {
+		return table[probeCmdKey(name, args)]
+	}
+}
+
+const (
+	regKeyHKLM  = `reg query HKLM\SOFTWARE\GitForWindows /v InstallPath`
+	regKeyHKCU  = `reg query HKCU\SOFTWARE\GitForWindows /v InstallPath`
+	whereKey    = `where git`
+	execPathKey = `git --exec-path`
+)
+
+// joinSlices 把几段候选拼成一条期望序列。
+func joinSlices(parts ...[]string) []string {
+	var out []string
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+func TestGitBashUsrBinDynamicCandidatesSequence(t *testing.T) {
+	up := t.TempDir()
+	la := t.TempDir()
+	t.Setenv("USERPROFILE", up)
+	t.Setenv("LOCALAPPDATA", la)
+	scoop := filepath.Join(up, `scoop`, `apps`, `git`, `current`, `usr`, `bin`)
+	winget := filepath.Join(la, `Programs`, `Git`, `usr`, `bin`)
+
+	regOut := func(root string) string {
+		return "HKEY_LOCAL_MACHINE\\SOFTWARE\\GitForWindows\r\n    InstallPath    REG_SZ    " + root + "\r\n"
+	}
+
+	// ④ 的回溯链:`where git` 给 `C:\Git\cmd\git.exe` → 从 `C:\Git\cmd` 往上。
+	chain4 := []string{`C:\Git\cmd\usr\bin`, `C:\Git\usr\bin`, `C:\usr\bin`}
+	// ⑤ 的回溯链:`git --exec-path` 给 `C:/Git/mingw64/libexec/git-core`。
+	chain5 := []string{
+		`C:\Git\mingw64\libexec\git-core\usr\bin`,
+		`C:\Git\mingw64\libexec\usr\bin`,
+		`C:\Git\mingw64\usr\bin`,
+		`C:\Git\usr\bin`,
+		`C:\usr\bin`,
+	}
+
+	cases := []struct {
+		name  string
+		table map[string]string
+		want  []string
+	}{
+		{
+			name: "③两条 → ④回溯链 → ⑤回溯链 → ⑥两条",
+			table: map[string]string{
+				regKeyHKLM:  regOut(`C:\Git`),
+				regKeyHKCU:  regOut(`C:\GitUser`),
+				whereKey:    "C:\\Git\\cmd\\git.exe\r\n",
+				execPathKey: "C:/Git/mingw64/libexec/git-core\r\n",
+			},
+			// ③ 内 HKLM 在前、HKCU 在后;⑥ 内 Scoop 在前、Winget 在后。
+			want: joinSlices(
+				[]string{`C:\Git\usr\bin`, `C:\GitUser\usr\bin`},
+				chain4, chain5,
+				[]string{scoop, winget},
+			),
+		},
+		{
+			name: "注册表两条都读不到时 ③ 贡献 0 条,④⑤⑥ 的相对顺序不变",
+			table: map[string]string{
+				regKeyHKLM:  "ERROR: The system was unable to find the specified registry key or value.\r\n",
+				regKeyHKCU:  "ERROR: The system was unable to find the specified registry key or value.\r\n",
+				whereKey:    "C:\\Git\\cmd\\git.exe\r\n",
+				execPathKey: "C:/Git/mingw64/libexec/git-core\r\n",
+			},
+			want: joinSlices(chain4, chain5, []string{scoop, winget}),
+		},
+		{
+			name:  "探测命令全不可用(空输出)时只剩 ⑥ 两条",
+			table: map[string]string{},
+			want:  []string{scoop, winget},
+		},
+		{
+			name: "④ 给两条 git.exe 时,两条回溯链按 where 的输出顺序依次展开",
+			table: map[string]string{
+				whereKey:    "C:\\A\\cmd\\git.exe\r\nC:\\B\\cmd\\git.exe\r\n",
+				execPathKey: "",
+			},
+			want: joinSlices(
+				[]string{`C:\A\cmd\usr\bin`, `C:\A\usr\bin`, `C:\usr\bin`},
+				[]string{`C:\B\cmd\usr\bin`, `C:\B\usr\bin`, `C:\usr\bin`},
+				[]string{scoop, winget},
+			),
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			stubProbeOutput(t, c.table)
+			got := gitBashUsrBinDynamicCandidates()
+			if len(got) != len(c.want) {
+				t.Fatalf("候选序列长度不对(%d vs %d):\n got=%q\nwant=%q", len(got), len(c.want), got, c.want)
+			}
+			for i := range c.want {
+				if got[i] != c.want[i] {
+					t.Fatalf("第 %d 条候选不对:\n got=%q\nwant=%q\n完整 got=%q", i, got[i], c.want[i], got)
+				}
+			}
+		})
+	}
+}
+
+// ⑥ 之前零覆盖。它不依赖任何子进程,只依赖两个环境变量,所以可以完全确定性地测。
+func TestScoopWingetUsrBins(t *testing.T) {
+	t.Run("路径构造:Scoop 在前、Winget 在后", func(t *testing.T) {
+		up := t.TempDir()
+		la := t.TempDir()
+		t.Setenv("USERPROFILE", up)
+		t.Setenv("LOCALAPPDATA", la)
+
+		got := scoopWingetUsrBins()
+		want := []string{
+			filepath.Join(up, `scoop`, `apps`, `git`, `current`, `usr`, `bin`),
+			filepath.Join(la, `Programs`, `Git`, `usr`, `bin`),
+		}
+		if len(got) != len(want) {
+			t.Fatalf("数量不对:got=%q want=%q", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("第 %d 条不对:got=%q want=%q", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("两个环境变量都空时一条都不给", func(t *testing.T) {
+		t.Setenv("USERPROFILE", "")
+		t.Setenv("LOCALAPPDATA", "")
+		if got := scoopWingetUsrBins(); len(got) != 0 {
+			t.Fatalf("环境变量为空时不该给候选:got=%q", got)
+		}
+	})
+
+	t.Run("只设 USERPROFILE 时只给 Scoop 那一条", func(t *testing.T) {
+		up := t.TempDir()
+		t.Setenv("USERPROFILE", up)
+		t.Setenv("LOCALAPPDATA", "")
+		got := scoopWingetUsrBins()
+		want := filepath.Join(up, `scoop`, `apps`, `git`, `current`, `usr`, `bin`)
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("应只给 Scoop 那一条:got=%q want=%q", got, want)
+		}
+	})
+
+	// 端到端:造出 Scoop 形态的目录,resolve 必须从 ⑥ 命中 —— 全程不起子进程。
+	t.Run("resolve 能从 ⑥ 命中 Scoop 形态", func(t *testing.T) {
+		up := t.TempDir()
+		la := t.TempDir()
+		t.Setenv("USERPROFILE", up)
+		t.Setenv("LOCALAPPDATA", la)
+		scoop := filepath.Join(up, `scoop`, `apps`, `git`, `current`, `usr`, `bin`)
+		if err := os.MkdirAll(scoop, 0o755); err != nil {
+			t.Fatalf("建 Scoop 形态目录失败: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(scoop, "bash.exe"), []byte("MZ"), 0o644); err != nil {
+			t.Fatalf("写假 bash.exe 失败: %v", err)
+		}
+
+		p := &gitBashProbe{static: nil, dynamic: scoopWingetUsrBins}
+		if got := p.resolve(); got != scoop {
+			t.Fatalf("应从 ⑥ 命中 Scoop 形态:got=%q want=%q", got, scoop)
+		}
+	})
 }
