@@ -470,6 +470,27 @@ func TestRunInEnvIgnoresInternalNamesWhenTrackingInjected(t *testing.T) {
 	}
 }
 
+// 删除失败必须**响亮**:与设置失败同一条底线 —— 写进 errors 并让本次调用失败,
+// 不得静默跳过(否则脚本会读到一个"看起来对"的旧值)。
+//
+// 正常调用链永远送不出含 `=` 的名字(envNames 按第一个 = 切,`i <= 0` 的条目根本不进
+// 注入记录),所以这里直接构造请求来逼出引擎侧那一支:Windows 的 .NET 明确拒绝
+// 名字里带等号,于是 session.ps1 的 catch 会被真正触发。
+func TestUnsetFailureIsReportedAndFailsTheCall(t *testing.T) {
+	c := startConn(t)
+	_, err := c.call(context.Background(), request{
+		Op:     "run",
+		Script: "1",
+		Unset:  []string{"A=B"},
+	})
+	if err == nil {
+		t.Fatal("删除失败被静默吞掉了")
+	}
+	if !strings.Contains(err.Error(), "cannot unset environment variable") {
+		t.Fatalf("错误没有点名是删除失败: %v", err)
+	}
+}
+
 // 「找不到解释器」是 Windows 上最典型的翻车形态:PATH 里没有 pwsh 时,
 // 必须按候选路径找到本机安装;全都落空才退回裸名字 "pwsh.exe"(让 exec 报自己的错)。
 func TestFindPwshFindsKnownInstallsWhenPathMisses(t *testing.T) {
