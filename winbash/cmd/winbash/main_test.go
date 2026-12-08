@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -389,6 +390,85 @@ func TestPruneDetachLogsKeepsNewestAndOnlyOurPattern(t *testing.T) {
 	}
 	// 目录读不到时静默返回(清理失败不能让 --detach 本身失败)。
 	pruneDetachLogs(filepath.Join(dir, "不存在"), 2)
+}
+
+// 回收必须钉在**生产路径**上:只测 pruneDetachLogs 这个函数不够 —— 把 detachRun
+// 里那行调用注掉,函数测试照样绿,而 --detach 实际上再也不清理了(评审实测如此)。
+//
+// 本用例走生产入口 run():把 os.TempDir() 指到临时目录(**绝不往真实 %TEMP% 写**,
+// 别的 worktree 还在并行跑),造 21 份递旧的日志 + 1 份别人的文件,跑一次 --detach,
+// 断言「最旧那份被清、其余 20 份还在、新日志建出来、别人的文件没被碰、父进程仍 exit 0」。
+func TestDetachPrunesOldLogsOnTheProductionPath(t *testing.T) {
+	dir := t.TempDir()
+	// os.TempDir() 在 Windows 上依次看 TMP / TEMP:两个都指过去,免得落到真实 %TEMP%。
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
+
+	const oldLogs = keepDetachLogs + 1 // 21 份:多出 1 份才会触发清理
+	olds := make([]string, oldLogs)
+	for i := range olds {
+		p := filepath.Join(dir, fmt.Sprintf("winbash-detach-old-%02d.log", i))
+		if err := os.WriteFile(p, []byte("old"), 0o600); err != nil {
+			t.Fatalf("写 %s 失败: %v", p, err)
+		}
+		// i=0 最旧、最后一份最新:清理只该动最旧那一份。
+		ts := time.Now().Add(-time.Duration(oldLogs-i) * time.Hour)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatalf("改 %s 的 mtime 失败: %v", p, err)
+		}
+		olds[i] = p
+	}
+	other := filepath.Join(dir, "winbash-other.log")
+	if err := os.WriteFile(other, []byte("别人的文件"), 0o600); err != nil {
+		t.Fatalf("写 %s 失败: %v", other, err)
+	}
+
+	// --endpoint 指向临时目录里的文件:--detach 自己不碰 daemon,但万一守卫退化,
+	// 它也不会去连调用者正在用的默认端点。
+	code, out, errOut := runCLI(t, "--detach", "-c", "echo hi", "--endpoint", filepath.Join(dir, "wiring.port"))
+	if code != 0 {
+		t.Fatalf("--detach 应当 exit 0: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+
+	// 子进程是 winbash.test 自己(它不认识 -c,会在 flag 解析处秒退)。它退出之前
+	// 还攥着日志句柄,不等它走掉的话 t.TempDir() 的清理会撞上 Access is denied。
+	var pid int
+	if _, err := fmt.Sscanf(out, "winbash: 已脱离启动,pid=%d", &pid); err != nil || pid <= 0 {
+		t.Fatalf("从父进程输出里解析 pid 失败: %q (%v)", out, err)
+	}
+	waitForProcessGone(t, pid)
+
+	logPath := detachLogPath(t, out)
+	if _, err := os.Stat(logPath); err != nil {
+		t.Errorf("--detach 报告的日志文件应当已建好: %v", err)
+	}
+	if _, err := os.Stat(olds[0]); err == nil {
+		t.Errorf("最旧的 %s 应当被清掉(21 份 → 留 20 份)", filepath.Base(olds[0]))
+	}
+	for _, p := range olds[1:] {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s 不该被清: %v", filepath.Base(p), err)
+		}
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("别人的文件 %s 不该被碰: %v", filepath.Base(other), err)
+	}
+
+	// 清理后留 20 份 + 本次新建 1 份 = 21 份。
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("读临时目录失败: %v", err)
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), "winbash-detach-") && strings.HasSuffix(e.Name(), ".log") {
+			n++
+		}
+	}
+	if n != keepDetachLogs+1 {
+		t.Errorf("目录里本工具的日志数 = %d,期望 %d(清理后留 %d 份 + 本次新建 1 份)",
+			n, keepDetachLogs+1, keepDetachLogs)
+	}
 }
 
 // run 的主路径:真拉起一个 daemon(端点指向临时目录),跑一条命令。

@@ -178,7 +178,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// 重复给同一个开关时 flag 包会静默取最后一个 —— `--wait --wait=false` 这种
 	// 自相矛盾的写法必须响亮拒绝,否则调用方以为在等、实际立即返回。
 	if wait.count > 1 {
-		fmt.Fprintln(stderr, "winbash: --wait 给了多次,无法判断该等还是不等")
+		fmt.Fprintln(stderr, "winbash: --wait 给了多次:按最后一次本可判定,但本项目不猜")
 		fmt.Fprintln(stderr, "原因: 重复给同一个开关时 flag 包会静默取最后一个,而 --wait 决定的是父进程的退出码")
 		fmt.Fprintln(stderr, "怎么办: 只写一次 --wait(要等就 --detach --wait -c '…',不等就只写 --detach)")
 		return 2
@@ -420,8 +420,8 @@ func detachRun(script string, positional []string, explicit map[string]bool,
 		if errors.As(waitErr, &ee) {
 			code = ee.ExitCode()
 		}
-		// ExitCode() 在进程被信号终止时是 -1,非 ExitError 的失败则没有码可取:
-		// 两种都必须给一个确定的非零码,不能退化成 0(那正是本 issue 要消灭的形态)。
+		// Wait() 返回非 ExitError 的失败、或 ExitCode() 给出非正值时,都没有可用的
+		// 真实码:两种都必须给一个确定的非零码,不能退化成 0(那正是本 issue 要消灭的形态)。
 		if code <= 0 {
 			code = 1
 		}

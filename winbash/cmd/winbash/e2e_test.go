@@ -1334,8 +1334,10 @@ func TestDetachWaitPropagatesScriptExitCode(t *testing.T) {
 	if !strings.Contains(string(data), "DETACH-WAIT-OUT") {
 		t.Errorf("日志应当含子进程的 stdout(DETACH-WAIT-OUT),实际: %q", string(data))
 	}
-	// --wait 是父进程自己的开关,绝不能转发给子进程(子进程不认识它会 exit 2)。
-	if strings.Contains(string(data), "not defined") {
+	// --wait 是父进程自己的开关,绝不能转发给子进程。子进程认识 --wait,但它没有
+	// --detach,泄露时会走三行式守卫并 exit 2 —— 判据钉在这句守卫文案上(旧的
+	// "not defined" 断言已失效:那是 --wait 还不存在时的表现,现在恒绿)。
+	if strings.Contains(string(data), "--wait 只对 --detach 有意义") {
 		t.Errorf("--wait 被转发给了子进程: %q", string(data))
 	}
 }
