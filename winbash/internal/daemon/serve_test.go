@@ -8,6 +8,8 @@ package daemon
 
 import (
 	"net"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -42,6 +44,57 @@ func TestServeFailsWhenEndpointUnwritable(t *testing.T) {
 	// 要带上那个路径 —— 否则使用者不知道该修哪个目录。
 	if !strings.Contains(errText, "no-such-subdir") {
 		t.Fatalf("错误信息没带上失败的路径: %v", err)
+	}
+}
+
+// ★ 收紧不了端口文件 ACL 时 Serve 必须**拒绝启动**,且磁盘上不留端口文件。
+//
+// 为什么必须拒绝:端口文件里是地址 + token,ACL 未收紧时同机低权限进程(沙箱组)
+// 读得到 token,等于绕过整个鉴权。比起"带着暴露窗口继续服务",不如让 daemon 起不来 ——
+// 这是本项目「不静默做错事」的底线。
+//
+// 用不存在的 USERNAME 让 icacls /grant:r 稳定失败(账户名解析不出来)。
+func TestServeRefusesToStartWhenIcaclsFails(t *testing.T) {
+	if _, err := exec.LookPath("icacls"); err != nil {
+		t.Skip("本机没有 icacls: " + err.Error())
+	}
+	t.Setenv("USERNAME", "winbash-no-such-user-xyz")
+	ep := filepath.Join(t.TempDir(), "wb.port")
+
+	err := Serve(ep, time.Minute, DefaultReadTimeout)
+	if err == nil {
+		t.Fatal("收紧 ACL 失败,Serve 却返回了 nil(会带着未收紧 ACL 的端口文件服务)")
+	}
+	if !strings.Contains(err.Error(), "收紧端口文件权限") || !strings.Contains(err.Error(), "拒绝启动") {
+		t.Fatalf("错误信息没说清问题与处置: %v", err)
+	}
+	// 判据的核心:不得留下端口文件 —— 剩下的空文件也可能被误当成"daemon 在跑",
+	// 而含 token 的文件一旦留下,本次的修复就形同虚设。
+	if _, statErr := os.Stat(ep); statErr == nil {
+		b, _ := os.ReadFile(ep)
+		t.Fatalf("收紧失败后端口文件仍然存在,内容=%q", b)
+	} else if !os.IsNotExist(statErr) {
+		t.Fatalf("检查端口文件是否存在时出错: %v", statErr)
+	}
+}
+
+// ★ 拿不到 USERNAME(构造不出授权参数)同样视为「无法收紧」:拒绝启动、不写 token。
+func TestServeRefusesToStartWithoutUsername(t *testing.T) {
+	t.Setenv("USERNAME", "")
+	ep := filepath.Join(t.TempDir(), "wb.port")
+
+	err := Serve(ep, time.Minute, DefaultReadTimeout)
+	if err == nil {
+		t.Fatal("USERNAME 为空导致无从收紧 ACL,Serve 却返回了 nil")
+	}
+	if !strings.Contains(err.Error(), "USERNAME") || !strings.Contains(err.Error(), "拒绝启动") {
+		t.Fatalf("错误信息没说清问题与处置: %v", err)
+	}
+	if _, statErr := os.Stat(ep); statErr == nil {
+		b, _ := os.ReadFile(ep)
+		t.Fatalf("拒绝启动后端口文件仍然存在,内容=%q", b)
+	} else if !os.IsNotExist(statErr) {
+		t.Fatalf("检查端口文件是否存在时出错: %v", statErr)
 	}
 }
 

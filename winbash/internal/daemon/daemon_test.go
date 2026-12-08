@@ -3,6 +3,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,7 +37,11 @@ func waitForEndpoint(t *testing.T, ep string, budget time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(ep); err == nil {
+		// 不能只看"文件存在":Serve 现在**先建空文件 → 收紧 ACL → 再写内容**,
+		// 空文件那个中间态是刻意保留的(readEndpoint 对空文件报错,client 会重试)。
+		// 收紧 ACL 要跑 icacls 子进程,窗口有几十毫秒,只等文件出现会让调用方
+		// 读到空内容("端口文件里没有地址")。等第一行地址出现才说明端点可用。
+		if b, err := os.ReadFile(ep); err == nil && strings.Contains(string(b), "\n") {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

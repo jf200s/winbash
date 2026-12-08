@@ -404,15 +404,15 @@ func TestPickSessionRejectsWhenStopping(t *testing.T) {
 	}
 }
 
-// ★ 收紧端口文件权限失败时必须**告警**,不能静默。
+// ★ 收紧端口文件权限失败时必须**返回 error**,让 Serve 拒绝启动,不能静默降级。
 //
-// restrictEndpointFile 是"token 之外的加固":Windows 上 os.WriteFile 的 0o600 不起作用,
-// 实测端口文件的 ACL 里带着沙箱组的 `(M)`,低权限进程因此读得到地址与 token。
-// 那段 icacls 若失败,daemon 仍然要继续跑(加固失败不该让服务起不来),但**必须**
-// 让使用者知道 —— 否则他会以为端点是私有的。
+// restrictEndpointFile 曾把 icecls 失败降级成"只打一行警告、daemon 照常跑":
+// 那时端口文件里已经写着 token,而这层加固恰恰是"不让同机低权限进程读到 token"的
+// 唯一手段 —— 加固没生效却继续服务,等于让一个知道地址的人直接借 daemon 身份执行命令。
 //
-// 用不存在的路径稳定命中失败分支:icacls 对不存在的文件必然报错。
-func TestRestrictEndpointFileWarnsWhenIcaclsFails(t *testing.T) {
+// 现在判据是返回的 error:调用方(Serve)据此删掉刚建的空文件并拒绝启动。
+// 用不存在的路径稳定命中 icacls 失败分支:icacls 对不存在的文件必然报错。
+func TestRestrictEndpointFileErrorsWhenIcaclsFails(t *testing.T) {
 	if os.Getenv("USERNAME") == "" {
 		t.Skip("本机没有 USERNAME,这条分支无从触发")
 	}
@@ -421,54 +421,34 @@ func TestRestrictEndpointFileWarnsWhenIcaclsFails(t *testing.T) {
 		t.Skip("本机没有 icacls: " + err.Error())
 	}
 
-	oldStderr := os.Stderr
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
+	err := restrictEndpointFile(filepath.Join(t.TempDir(), "no-such-subdir", "endpoint.port"))
+	if err == nil {
+		t.Fatal("icacls 失败却返回 nil —— Serve 会带着未收紧 ACL 的端口文件继续启动")
 	}
-	os.Stderr = w
-	defer func() { os.Stderr = oldStderr }()
-
-	restrictEndpointFile(`Z:\definitely-no-such-dir-xyz\endpoint.port`)
-
-	os.Stderr = oldStderr
-	_ = w.Close()
-	var buf bytes.Buffer
-	_, _ = io.Copy(&buf, r)
-	_ = r.Close()
-	warn := buf.String()
-
-	if !strings.Contains(warn, "收紧端口文件权限失败") {
-		t.Fatalf("icacls 失败却没有任何告警 —— 使用者会以为端口文件是私有的:stderr=%q", warn)
+	if !strings.Contains(err.Error(), "收紧端口文件权限") {
+		t.Fatalf("错误信息没点明是端口文件权限问题: %v", err)
 	}
 }
 
-// ★ restrictEndpointFile 在拿不到 USERNAME 时必须**什么也不做**而不是瞎调。
+// ★ 拿不到 USERNAME(构造不出 icacls 授权参数)时,必须同样返回 error。
 //
 // 这条分支的真实意义:USERNAME 为空意味着环境异常(服务账户、裁剪过的环境)。
-// 此时我们没法构造 icacls 的授权参数,与其传一个 `:(R,W)` 让 icacls 报错刷屏,
-// 不如直接返回 —— 权限收紧是加固手段,失败不该让 daemon 起不来。
-func TestRestrictEndpointFileNoOpsWithoutUsername(t *testing.T) {
+// 以前它直接 return、什么也不做,于是 daemon 照常带着未收紧 ACL 的端口文件跑起来 ——
+// 与 icacls 失败同一条暴露路径。现在它被视为"无法收紧",由 Serve 拒绝启动。
+func TestRestrictEndpointFileErrorsWithoutUsername(t *testing.T) {
 	t.Setenv("USERNAME", "")
-	// 传一个不存在的路径:若它没提前返回,icacls 会因路径不存在而报错到 stderr。
-	oldStderr := os.Stderr
-	r, w, err := os.Pipe()
-	if err != nil {
+	ep := filepath.Join(t.TempDir(), "wb.port")
+	if err := os.WriteFile(ep, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	os.Stderr = w
-	defer func() { os.Stderr = oldStderr }()
 
-	restrictEndpointFile(`Z:\definitely-no-such-endpoint-file.port`)
-
-	os.Stderr = oldStderr
-	_ = w.Close()
-	var buf bytes.Buffer
-	_, _ = io.Copy(&buf, r)
-	_ = r.Close()
-
-	if buf.Len() != 0 {
-		t.Fatalf("USERNAME 为空时应当直接返回、不调用 icacls,却输出: %q", buf.String())
+	err := restrictEndpointFile(ep)
+	if err == nil {
+		t.Fatal("USERNAME 为空却返回 nil —— Serve 会带着未收紧 ACL 的端口文件启动")
+	}
+	// 错误里必须点名 USERNAME 为空:这是"提前返回"与"icacls 真的跑了并失败"的区别。
+	if !strings.Contains(err.Error(), "USERNAME") {
+		t.Fatalf("错误信息没说清是 USERNAME 为空: %v", err)
 	}
 }
 
@@ -501,7 +481,9 @@ func TestRestrictEndpointFileGrantsDelete(t *testing.T) {
 		_ = os.Remove(ep)
 	}()
 
-	restrictEndpointFile(ep)
+	if rerr := restrictEndpointFile(ep); rerr != nil {
+		t.Fatalf("restrictEndpointFile 失败: %v", rerr)
+	}
 
 	out, err := icaclsRun(ep)
 	if err != nil {
