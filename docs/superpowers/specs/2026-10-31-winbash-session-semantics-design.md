@@ -1,6 +1,7 @@
 # winbash 会话语义专项设计:EXIT trap / export PATH / 后台 job(2026-10-31)
 
-**状态:待用户拍板,尚未实现。** 本文只描述设计与取舍,不改任何产品代码。
+**状态:三项均已拍板并落地(2026-10-31):① 维持现状(测试钉住)、② 重派生 searchPath、③ `--detach` + `&` 警告。** 本文其余方案为历史取舍记录。
+落地证据:① `TestExitTrapFiresOnEveryPersistentCommand`(`winbash/internal/shell/trapexit_test.go:31`);② `syncSearchPath`(`winbash/internal/shell/shell.go:138`)与 `winbash/internal/shell/sessionpath_test.go`;③ `winbash/internal/shell/backgroundwarn_test.go` 与 `TestDetachSpawnsIndependentProcess`(`winbash/cmd/winbash/e2e_test.go:1214`);提交 `4b9ddee` / `0bd38a1` / `b5035f7`。
 
 > 一句话:三个分叉同源于「**每次请求是一次 Run**」的会话模型 —— 会话是常驻的 `interp.Runner`,请求是喂给它的一段 `*syntax.File`,请求结束 ≠ 会话结束,于是「退出」「环境」「进程生命周期」这三件在真 bash 里绑在同一个进程上的事,在 winbash 里各自有了不同的终点。本文逐项给现状证据、选项表与推荐;结尾给「若全部按推荐落地」的分批实施顺序。
 
