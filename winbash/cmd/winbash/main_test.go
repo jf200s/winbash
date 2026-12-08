@@ -65,8 +65,16 @@ func startDaemon(t *testing.T, ep string) {
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(ep); err == nil {
-			return
+		// 不能只看"文件存在":Serve 现在**先建空文件 → 收紧 ACL(icacls 子进程,几十毫秒)
+		// → 再写地址+token → 再收紧一次**。空文件那一刻端点还不可用 —— 只等文件出现
+		// 会让紧跟着的 --status 读到空内容,报「端口文件 … 不存在」(集成门禁实测红过)。
+		// 判据与 internal/daemon/daemon_test.go 的 waitForEndpoint、guard_test.go 的
+		// readEndpointFile 同形:首行 trim 后非空,且至少两行(地址 + token)。
+		if b, err := os.ReadFile(ep); err == nil {
+			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+			if len(lines) >= 2 && strings.TrimSpace(lines[0]) != "" {
+				return
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
