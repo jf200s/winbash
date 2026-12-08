@@ -104,6 +104,8 @@ ensureDaemon:
         超过 startupBudget → 报错(沿用现有错误文案)
 ```
 
+> **2026-12-08 实现变更（issue #11）**：启动等待不再固定睡眠 20ms，改为指数退避 `2ms → 5ms → 10ms → 20ms`（20ms 封顶，`startupBudget = 20s` 总预算不变）。上面伪代码里的「轮询 20ms」现在只描述**稳态间隔**，首轮已从 2ms 起；照这段重新实现不能退回固定 20ms。回归：`internal/client/startup_test.go` 的 `TestStartupWaitPollsWithExponentialBackoff` / `TestPollSleepDefaultActuallySleeps` / `TestEnsureDaemonExceptResetsBackoffBetweenItsTwoWaits`。
+
 要点：**持锁时间只覆盖 spawn 与等就绪**（毫秒到 3 秒级），不覆盖命令执行——否则并发就没了。
 
 ### 4.2 陈旧锁

@@ -3,6 +3,9 @@
 **状态:三项均已拍板并落地(2026-10-31):① 维持现状(测试钉住)、② 重派生 searchPath、③ `--detach` + `&` 警告。** 本文其余方案为历史取舍记录。
 落地证据:① `TestExitTrapFiresOnEveryPersistentCommand`(`winbash/internal/shell/trapexit_test.go:31`);② `syncSearchPath`(`winbash/internal/shell/shell.go:138`)与 `winbash/internal/shell/sessionpath_test.go`;③ `winbash/internal/shell/backgroundwarn_test.go` 与 `TestDetachSpawnsIndependentProcess`(`winbash/cmd/winbash/e2e_test.go:1214`);提交 `4b9ddee` / `0bd38a1` / `b5035f7`。
 
+> **2026-12-08 追加（issue #4）**:③ 的落地路径扩展出 **`winbash --detach --wait`** —— 父进程等脱离子进程跑完并把**真实退出码**原样带出去(脚本 `exit 7` → 父进程 7;语法错 → 与直接跑同码);`--wait` 不转发给子进程,单独给或重复给一律 exit 2。默认 `--detach` 语义一字未变(立即返回 0)。文档见 `winbash/README.md` 与 `winbash/已知差异与限制.md` 第 84 行;回归 `TestDetachWaitPropagatesScriptExitCode` / `TestDetachWaitPropagatesSyntaxErrorExitCode` / `TestWaitUsageGuards`。
+
+
 > 一句话:三个分叉同源于「**每次请求是一次 Run**」的会话模型 —— 会话是常驻的 `interp.Runner`,请求是喂给它的一段 `*syntax.File`,请求结束 ≠ 会话结束,于是「退出」「环境」「进程生命周期」这三件在真 bash 里绑在同一个进程上的事,在 winbash 里各自有了不同的终点。本文逐项给现状证据、选项表与推荐;结尾给「若全部按推荐落地」的分批实施顺序。
 
 审计与用户已确认三项一起定夺。写作口径与既有 spec 一致(2026-10-13 设计、2026-10-17 并发设计):**实测先行,每条结论给 file:line 或命令输出**。
