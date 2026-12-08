@@ -310,9 +310,9 @@ func TestDetachUsageGuards(t *testing.T) {
 // --stop/--status 连不上很快返回 1 —— 用例照样红,不会假绿,也不会挂住前台 daemon。
 func TestWaitUsageGuards(t *testing.T) {
 	combos := [][]string{
-		{"--wait"},                                       // 裸 --wait:没有 --detach
-		{"--wait", "-c", "echo hi"},                      // 脚本照跑、--wait 被静默吞掉 —— 不行
-		{"--wait", "ls", "-l"},                           // 位置参数同理
+		{"--wait"},                  // 裸 --wait:没有 --detach
+		{"--wait", "-c", "echo hi"}, // 脚本照跑、--wait 被静默吞掉 —— 不行
+		{"--wait", "ls", "-l"},      // 位置参数同理
 		{"--wait", "--status", "--endpoint", tmpEndpoint(t)},
 		{"--wait", "--stop", "--endpoint", tmpEndpoint(t)},
 		{"--wait", "--serve", "--endpoint", t.TempDir()},
@@ -338,6 +338,57 @@ func TestWaitUsageGuards(t *testing.T) {
 			t.Errorf("%v: code=%d want 2 stderr=%q", c, code, errOut)
 		}
 	}
+}
+
+// pruneDetachLogs 只清**本工具自己命名**的日志(winbash-detach-*.log),按 mtime
+// 留最新的 keep 份。别人的文件、名字差一个字符的文件、同名目录,一个都不许碰 ——
+// 清理误伤用户文件比不清更糟。
+func TestPruneDetachLogsKeepsNewestAndOnlyOurPattern(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, age time.Duration) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(name), 0o600); err != nil {
+			t.Fatalf("写 %s 失败: %v", name, err)
+		}
+		ts := time.Now().Add(-age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatalf("改 %s 的 mtime 失败: %v", name, err)
+		}
+		return p
+	}
+	oldest := write("winbash-detach-aaa.log", 3*time.Hour)
+	middle := write("winbash-detach-bbb.log", 2*time.Hour)
+	newest := write("winbash-detach-ccc.log", 1*time.Hour)
+	// 以下四个都不该被碰:不是本工具的命名模式、或不是普通文件。
+	other := write("winbash-other.log", 9*time.Hour)
+	wrongExt := write("winbash-detach-ddd.txt", 9*time.Hour)
+	noPrefix := write("detach-eee.log", 9*time.Hour)
+	dirNamed := filepath.Join(dir, "winbash-detach-fff.log")
+	if err := os.Mkdir(dirNamed, 0o700); err != nil {
+		t.Fatalf("建目录失败: %v", err)
+	}
+
+	pruneDetachLogs(dir, 2)
+
+	for _, p := range []string{middle, newest, other, wrongExt, noPrefix} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s 不该被删: %v", filepath.Base(p), err)
+		}
+	}
+	if _, err := os.Stat(oldest); err == nil {
+		t.Errorf("最旧的 %s 应当被清掉(只留最新 2 份)", filepath.Base(oldest))
+	}
+	if fi, err := os.Stat(dirNamed); err != nil || !fi.IsDir() {
+		t.Errorf("同名目录不该被删: err=%v", err)
+	}
+
+	// 数量没超过 keep 时一个都不删。
+	pruneDetachLogs(dir, 20)
+	if _, err := os.Stat(middle); err != nil {
+		t.Errorf("keep 足够大时不该删任何文件: %v", err)
+	}
+	// 目录读不到时静默返回(清理失败不能让 --detach 本身失败)。
+	pruneDetachLogs(filepath.Join(dir, "不存在"), 2)
 }
 
 // run 的主路径:真拉起一个 daemon(端点指向临时目录),跑一条命令。
