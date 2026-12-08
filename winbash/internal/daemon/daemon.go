@@ -171,6 +171,16 @@ func Serve(endpoint string, idleTimeout, readTimeout time.Duration) error {
 		_ = os.Remove(endpoint)
 		return fmt.Errorf("daemon: 写端口文件失败: %w", err)
 	}
+	// 写 token 用的是**重新打开**的句柄(前面收紧 ACL 时那个 f 已经关了)。
+	// 覆盖写本身不改 ACL,但「收紧」与「重开」之间理论上仍有被替换/重开的缝 ——
+	// 再收紧一次把它封死:此刻文件里已经是 token,绝不能让它停在未收紧的 ACL 上。
+	// 失败处理与第一次收紧一致:删除文件、拒绝启动,不留含 token 的残留。
+	if err := restrictEndpointFile(endpoint); err != nil {
+		if rmErr := os.Remove(endpoint); rmErr != nil {
+			return fmt.Errorf("daemon: %w; 删除端口文件也失败(%v),文件仍在 %s 且含 token,请手工删除;daemon 拒绝启动", err, rmErr, endpoint)
+		}
+		return fmt.Errorf("daemon: %w; 已删除含 token 的端口文件 %s,daemon 拒绝启动", err, endpoint)
+	}
 	defer removeIfOwned(endpoint, ln.Addr().String())
 
 	stopCtx, stopStop := context.WithCancel(context.Background())
