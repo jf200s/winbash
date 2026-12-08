@@ -54,9 +54,9 @@ func svcList(ctx context.Context, conn *pwsh.Conn, argv []string, jsonOut bool, 
 			}
 			sawFilter = a
 			if a == "--running" {
-				filter = " | Where-Object { $_.Status.ToString() -eq 'Running' }"
+				filter = " | Where-Object { " + svcStatusExpr + " -eq 'Running' }"
 			} else {
-				filter = " | Where-Object { $_.Status.ToString() -eq 'Stopped' }"
+				filter = " | Where-Object { " + svcStatusExpr + " -eq 'Stopped' }"
 			}
 		case "--header":
 			withHeader = true
@@ -137,9 +137,25 @@ func svcControl(ctx context.Context, conn *pwsh.Conn, action string, argv []stri
 	return errs.ExitOK
 }
 
+// svcStatusExpr / svcStartTypeExpr 把枚举属性安全地转成字符串。
+//
+// **null 保护是必需的**：`Get-Service` 在少数服务上会给 null 枚举值（本机实测：287 个
+// 服务里 McmSvc 的 `StartType` 为 null）。直接 `.ToString()` 会让 PowerShell 抛
+// 「不能对值为 Null 的表达式调用方法」——整条 `svc` 命令失败、stdout 一个字节都没有，
+// 调用方无从分辨「没有服务」与「查询崩了」。
+//
+// 为什么给 `Unknown` 而不是空串或跳过该行：① 保住 `svcColumns` 的三列 TSV 结构
+// （使用者会写死 `cut -f2`）；② 不是裸数字，守住「值保证」；③ **不丢行**——把服务整行
+// 跳过等于静默隐瞒一个服务，违反「不静默做错事」；④ 可见，调用方能自己判断。
+const (
+	svcStatusExpr    = "$(if ($null -eq $_.Status) { 'Unknown' } else { $_.Status.ToString() })"
+	svcStartTypeExpr = "$(if ($null -eq $_.StartType) { 'Unknown' } else { $_.StartType.ToString() })"
+)
+
 // svcProjection 是把服务对象压成三列的固定投影。
 //
-// `$_.Status.ToString()` 这两个 ToString() 是值保证的落地点:不加它们,
+// `$_.Status.ToString()` 这两个 ToString() 是值保证的落地点：不加它们,
 // ConvertTo-Json 会把枚举序列化成裸数字(实测:StartType 给的是 `3`),
 // 而 `3` 正是 spec §6 点名要消灭的 "STATE: 1" 那一类歧义。
-var svcProjection = " | ForEach-Object { [ordered]@{ Name = $_.Name; Status = $_.Status.ToString(); StartType = $_.StartType.ToString() } }"
+var svcProjection = " | ForEach-Object { [ordered]@{ Name = $_.Name; Status = " +
+	svcStatusExpr + "; StartType = " + svcStartTypeExpr + " } }"
