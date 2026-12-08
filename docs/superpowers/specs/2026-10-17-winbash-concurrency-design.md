@@ -1,6 +1,7 @@
 # winbash 并发设计(2026-10-17)
 
-**状态：待 review，尚未实现。** 本文只描述设计与取舍，不改代码。
+**状态：已实现（2026-10-17 落地）。** 本文保留设计与取舍记录。
+落地证据：`TestConcurrentFirstStartSpawnsOneDaemon` / `TestStaleStartLockIsTakenOver`（启动锁，提交 `813b529`）、`TestSessionsRunInParallel` / `TestSameSessionKeepsStateAndStaysSerial` / `TestSessionLimitIsRejected`（会话池与 `--session`，提交 `77cc062` / `0e625d9`，测试见 `winbash/cmd/winbash/e2e_test.go`）。
 
 > 一句话：默认行为一字不变（会话持久、请求串行）；新增**显式会话名**，不同会话名之间才真正并行。
 > 这同时修掉「并发首次启动留下一堆孤儿 daemon」——那个是纯 bug，与并发模型无关。
@@ -26,7 +27,7 @@
 
 危害不只是"多几个进程"：**赢家之外的 7 个各自持有一个 `Session`**（其中用到 ② 层的还会各持一个常驻 pwsh），白占内存；而 `--status` 看不到它们、`--stop` 停不掉它们。
 
-### 1.2 并发请求完全串行（设计欠账）
+### 1.2 并发请求完全串行（设计时的现状，已由 P1 会话池解决）
 
 `daemon.Serve` 是 `Accept → handle` **同步**调用（`internal/daemon/daemon.go:82-90`），`Session` 全生命周期只建一次（`:72`），而 `shell.Session` 的注释写着「不保证并发安全(interp.Runner 本身也不安全)」（`internal/shell/shell.go:46`）。
 
