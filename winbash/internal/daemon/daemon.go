@@ -128,6 +128,12 @@ type daemon struct {
 // 退出时(两种情况都算)必须删除端口文件 —— 否则下次 client 会读到陈旧端口、
 // 连上一个不存在的地址。
 func Serve(endpoint string, idleTimeout, readTimeout time.Duration) error {
+	return ServeWithStartupHook(endpoint, idleTimeout, readTimeout, nil)
+}
+
+// ServeWithStartupHook runs ready after endpoint setup and before accepting requests.
+// Only the automatically launched CLI daemon uses it to retire its startup stderr pipe.
+func ServeWithStartupHook(endpoint string, idleTimeout, readTimeout time.Duration, ready func() error) error {
 	if readTimeout <= 0 {
 		readTimeout = DefaultReadTimeout
 	}
@@ -182,6 +188,11 @@ func Serve(endpoint string, idleTimeout, readTimeout time.Duration) error {
 		return fmt.Errorf("daemon: %w; 已删除含 token 的端口文件 %s,daemon 拒绝启动", err, endpoint)
 	}
 	defer removeIfOwned(endpoint, ln.Addr().String())
+	if ready != nil {
+		if err := ready(); err != nil {
+			return err
+		}
+	}
 
 	stopCtx, stopStop := context.WithCancel(context.Background())
 	now := time.Now()

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,9 +20,10 @@ import (
 )
 
 const (
-	dialTimeout    = 3 * time.Second
-	startupBudget  = 20 * time.Second
-	createNoWindow = 0x08000000 // CREATE_NO_WINDOW
+	dialTimeout      = 3 * time.Second
+	startupBudget    = 20 * time.Second
+	startupStderrMax = 4 << 10
+	createNoWindow   = 0x08000000 // CREATE_NO_WINDOW
 )
 
 // startupPollSteps 是启动等待的退避序列:2ms → 5ms → 10ms → 20ms,之后一直停在 20ms。
@@ -751,6 +753,10 @@ func ensureDaemon(endpoint string, idle time.Duration) (endpointInfo, error) {
 // 一旦那次读到的仍是死地址,就走到 spawnDaemon:新 daemon 的 os.WriteFile 会
 // 覆盖写同一个文件(ACL 里 W 仍在),于是残留文件被改写成新地址,自愈。
 func ensureDaemonExcept(endpoint, deadAddr string, idle time.Duration) (endpointInfo, error) {
+	return ensureDaemonExceptWithStarter(endpoint, deadAddr, idle, spawnDaemon)
+}
+
+func ensureDaemonExceptWithStarter(endpoint, deadAddr string, idle time.Duration, start func(string, time.Duration) (*daemonStartup, error)) (endpointInfo, error) {
 	if info, err := readEndpoint(endpoint); trustEndpoint(info, err, deadAddr) {
 		return info, nil
 	}
@@ -801,10 +807,12 @@ func ensureDaemonExcept(endpoint, deadAddr string, idle time.Duration) (endpoint
 			release()
 			return info, nil
 		}
-		if serr := spawnDaemon(endpoint, idle); serr != nil {
+		started, serr := start(endpoint, idle)
+		if serr != nil {
 			release()
 			return endpointInfo{}, fmt.Errorf("client: 启动 daemon 失败: %w", serr)
 		}
+		defer started.close()
 		// 新 daemon 的 os.WriteFile 会**覆盖写**那个删不掉的残留文件(ACL 里的 W 还在),
 		// 所以下面等的不是"文件出现",而是"文件里出现一个不是 deadAddr 的地址"。
 		spawnDeadline := time.Now().Add(startupBudget)
@@ -814,10 +822,17 @@ func ensureDaemonExcept(endpoint, deadAddr string, idle time.Duration) (endpoint
 				release()
 				return info, nil
 			}
+			if exited, err := started.checkExit(); exited || err != nil {
+				release()
+				if err == nil {
+					err = errors.New("进程正常退出，但未就绪")
+				}
+				return endpointInfo{}, fmt.Errorf("client: daemon 启动时退出: %w%s", err, started.diagnostic())
+			}
 			pollSleep(spawnWait.next())
 		}
 		release()
-		return endpointInfo{}, fmt.Errorf("client: daemon 在 %s 内没有起来", startupBudget)
+		return endpointInfo{}, fmt.Errorf("client: daemon 在 %s 内没有起来%s", startupBudget, started.diagnostic())
 	}
 }
 
@@ -928,11 +943,58 @@ func readEndpoint(endpoint string) (endpointInfo, error) {
 	return info, nil
 }
 
+// daemonStartup 只在启动期间向调用方报告 stderr；常驻进程不会写磁盘日志。
+type daemonStartup struct {
+	mu        sync.Mutex
+	stderr    []byte
+	truncated bool
+	checkExit func() (bool, error)
+	release   func()
+}
+
+func (d *daemonStartup) close() {
+	if d.release != nil {
+		d.release()
+	}
+}
+
+func (d *daemonStartup) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := len(p)
+	if n >= startupStderrMax {
+		d.truncated = d.truncated || n > startupStderrMax || len(d.stderr) != 0
+		d.stderr = append(d.stderr[:0], p[n-startupStderrMax:]...)
+		return n, nil
+	}
+	if drop := len(d.stderr) + n - startupStderrMax; drop > 0 {
+		d.truncated = true
+		d.stderr = d.stderr[:copy(d.stderr, d.stderr[drop:])]
+	}
+	d.stderr = append(d.stderr, p...)
+	return n, nil
+}
+
+func (d *daemonStartup) diagnostic() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	msg := strings.TrimSpace(string(d.stderr))
+	if msg == "" {
+		return ""
+	}
+	label := "stderr"
+	if d.truncated {
+		label = "stderr 尾部"
+	}
+	// 不读取端口文件或环境作为诊断；引号保留信息并转义控制字符。
+	return fmt.Sprintf("; daemon %s: %q", label, msg)
+}
+
 // spawnDaemon 以 --serve 重新启动自己。隐藏窗口,不打扰使用者。
-func spawnDaemon(endpoint string, idle time.Duration) error {
+func spawnDaemon(endpoint string, idle time.Duration) (*daemonStartup, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cmd := exec.Command(exe, serveArgs(endpoint, idle)...)
 	// 子进程不能继承这几个环境变量:它们是**client 侧**的默认值来源,而 daemon
@@ -940,13 +1002,61 @@ func spawnDaemon(endpoint string, idle time.Duration) error {
 	// 实测后果:设了 WINBASH_SESSION_NAME 之后 `--serve` 直接 exit 2,daemon 永远
 	// 起不来,连 `--stop` 这个唯一处置也一起废 —— 而那个变量正是 README 推荐
 	// 并行子代理去设的。
-	cmd.Env = daemonEnv(os.Environ())
+	cmd.Env = append(daemonEnv(os.Environ()), AutoServeEnv+"=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: createNoWindow,
 	}
-	return cmd.Start()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	// *os.File avoids os/exec retaining a copy goroutine tied to Cmd.Wait.
+	cmd.Stderr = writer
+	err = cmd.Start()
+	_ = writer.Close()
+	if err != nil {
+		_ = reader.Close()
+		return nil, err
+	}
+	startup := &daemonStartup{}
+	drained := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(startup, reader)
+		close(drained)
+	}()
+	startup.release = func() {
+		_ = reader.Close()
+		_ = cmd.Process.Release()
+	}
+	startup.checkExit = func() (bool, error) {
+		var status uint32
+		var waitErr error
+		if err := cmd.Process.WithHandle(func(handle uintptr) {
+			status, waitErr = syscall.WaitForSingleObject(syscall.Handle(handle), 0)
+		}); err != nil {
+			return false, err
+		}
+		if waitErr != nil {
+			return false, waitErr
+		}
+		if status != syscall.WAIT_OBJECT_0 {
+			return false, nil
+		}
+		err := cmd.Wait() // no copying goroutine in os/exec; the child already exited
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-drained:
+		case <-timer.C: // a descendant might still hold a pipe handle
+		}
+		return true, err
+	}
+	return startup, nil
 }
+
+// AutoServeEnv marks only the --serve child launched with a startup diagnostic pipe.
+const AutoServeEnv = "WINBASH_INTERNAL_AUTO_SERVE"
 
 // daemonEnv 从环境里摘掉那些「只该影响 client」的变量,给拉起的 daemon 用。
 //
@@ -958,6 +1068,7 @@ func spawnDaemon(endpoint string, idle time.Duration) error {
 func daemonEnv(env []string) []string {
 	drop := map[string]bool{
 		"WINBASH_SESSION_NAME": true,
+		AutoServeEnv:           true,
 	}
 	out := make([]string, 0, len(env))
 	for _, kv := range env {

@@ -232,7 +232,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if serve {
-		if err := daemon.Serve(endpoint, idle, daemon.DefaultReadTimeout); err != nil {
+		var ready func() error
+		if os.Getenv(client.AutoServeEnv) == "1" && stderr == os.Stderr {
+			if err := os.Unsetenv(client.AutoServeEnv); err != nil {
+				fmt.Fprintln(stderr, "winbash: serve:", err)
+				return 1
+			}
+			ready = detachStartupStderr
+		}
+		if err := daemon.ServeWithStartupHook(endpoint, idle, daemon.DefaultReadTimeout, ready); err != nil {
+			if ready != nil {
+				stderr = os.Stderr // startup failure uses the pipe; later errors use NUL.
+			}
 			fmt.Fprintln(stderr, "winbash: serve:", err)
 			return 1
 		}

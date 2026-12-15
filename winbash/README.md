@@ -480,8 +480,10 @@ daemon 会删除端口文件并**拒绝启动**(`--serve` 退出码 1,错误里�
 
 这也意味着两类环境会从「能用」变成「拒绝启动」:`USERNAME` 缺失的服务账户/计划任务,
 以及 `--endpoint` 指向 FAT32 / exFAT / 部分网络共享这类不支持 ACL 的卷。经 client 自动
-拉起 daemon 时,client 会等满 20s 后报一句泛化的 `client: daemon 在 20s 内没有起来`
-(不会点名 ACL 失败)。
+拉起 daemon 时，若子进程在就绪前退出，client 立即报告退出原因和最多 4 KiB 的 stderr 尾部
+（例如缺少 `USERNAME` 或 ACL 收紧失败）。仍在运行但未就绪时，保留 20s 启动等待上限。
+启动完成后，自动拉起的 daemon 将 stderr 切换回 `NUL`，不依赖调用方的管道、不落盘。
+手动运行 `--serve` 时，stderr 仍写到调用方指定的目的地。
 
 ## 嵌套调用
 
