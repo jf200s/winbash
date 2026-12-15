@@ -682,3 +682,16 @@ $env:WINBASH_BENCH=1; go test ./cmd/winbash/ -run Latency -v
 约束:**唯一直接依赖**是 `mvdan.cc/sh/v3`(实测带入 `golang.org/x/sys`、`golang.org/x/term` 两个间接依赖)。
 依赖镜像要设 `GOPROXY=https://goproxy.cn,direct`(`proxy.golang.org` 在本机不通)。
 设计文档与实现计划在 `docs/superpowers/` 下。
+
+### 验收：中文路径下的 Git Bash 探测
+
+在已使用 OEM CP936 的 Windows 上，从 `winbash/` 运行下面两条。无需修改系统区域设置、控制台代码页或注册表：
+
+```powershell
+go test ./internal/winprobe -run '^TestDecodeProbeOutput$' -count=1 -v
+go test ./internal/shell -run '^TestBuildSearchPathFindsChineseGitViaWhereOnCP936$' -count=1 -v
+```
+
+- 第一条用固定的 CP936 字节验证解码，在其他 Windows 代码页上也能运行。
+- 第二条在临时的 `工具\Git` 下创建占位文件，调用系统 `where.exe`，验证实际搜索路径的首项是该临时安装的 `usr\bin`。占位文件不会被执行；非 CP936 环境会显示 `SKIP`，不算通过这条实测。
+- 如果手边已有装在中文目录的 Git for Windows，可另用 `where.exe git` 与 `reg query HKLM\SOFTWARE\GitForWindows /v InstallPath` 核对探测来源；如果是仅当前用户安装，把 `HKLM` 换成 `HKCU`。若标准安装目录先命中，不要把结果算作动态探测验证。

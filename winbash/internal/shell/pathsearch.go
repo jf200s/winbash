@@ -1,14 +1,12 @@
 package shell
 
 import (
-	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
-	"time"
+
+	"winbash/internal/winprobe"
 )
 
 // gitBashUsrBinCandidates 是 Git Bash 的 usr\bin **静态**候选(探测链的 ① ②)。
@@ -262,30 +260,5 @@ func scoopWingetUsrBins() []string {
 	return out
 }
 
-// gitBashProbeTimeout 是单条探测命令的预算。探测链每个包各跑一次(一个进程里最多
-// 两遍),但它一旦卡住就等于会话初始化卡住,所以给一个上限。
-const gitBashProbeTimeout = 5 * time.Second
-
-// createNoWindow 是 CREATE_NO_WINDOW(与 internal/daemon、internal/client 同值)。
-const createNoWindow = 0x08000000
-
-// probeOutput 跑一条探测命令并返回 stdout。
-//
-// 做成包级 var 而不是 func,是为了让测试能把它换成一张「命令 → 输出」的表,
-// 从而在不依赖本机装没装 Git 的前提下断言**整条探测链的候选序列**(见
-// pathsearch_probe_test.go 的 TestGitBashUsrBinDynamicCandidatesSequence)。
-// 生产行为与写成 func 时完全一致。
-//
-// **任何**失败(命令不存在 / 非零退出 / 超时 / 输出解析不出来)都返回空串:探测链只
-// 负责「多给几个候选」,失败必须静默跳过 —— 不得报错、不得让 BuildSearchPath 失败。
-var probeOutput = func(name string, args ...string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), gitBashProbeTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	return string(out)
-}
+// probeOutput 由两个包共用字节解码和执行逻辑；保留注入点用于探测链测试。
+var probeOutput = winprobe.Output
