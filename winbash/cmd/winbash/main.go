@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -402,31 +403,49 @@ func detachRun(script string, positional []string, explicit map[string]bool,
 		return 1
 	}
 	pid := cmd.Process.Pid
-	fmt.Fprintf(stdout, "winbash: 已脱离启动,pid=%d,日志: %s\n", pid, logFile.Name())
+	if !jsonOut {
+		fmt.Fprintf(stdout, "winbash: 已脱离启动,pid=%d,日志: %s\n", pid, logFile.Name())
+	}
 
+	var code int
 	if !wait {
 		// 不 Wait:子进程要活过本进程。Release 交还句柄、解除「将来要 Wait」的约定。
 		// 与 cmd.Wait() 互斥 —— --wait 那条路不 Release。
 		_ = cmd.Process.Release()
 		_ = logFile.Close() // 子进程持有自己那份重定向句柄,父进程这份立即关掉
-		return 0
+	} else {
+		waitErr := cmd.Wait()
+		_ = logFile.Close()
+		if waitErr != nil {
+			var ee *exec.ExitError
+			if errors.As(waitErr, &ee) {
+				code = ee.ExitCode()
+			}
+			// Wait() 失败却没有可用的退出码时,绝不能退化成 0。
+			if code <= 0 {
+				code = 1
+			}
+		}
+		// JSON 已经携带成功的退出码,不再往 stderr 写一条成功提示;失败诊断仍保留。
+		if !jsonOut || code != 0 {
+			fmt.Fprintf(stderr, "winbash: --detach --wait: 子进程 pid=%d 已结束,退出码=%d\n", pid, code)
+		}
 	}
 
-	waitErr := cmd.Wait()
-	_ = logFile.Close()
-	code := 0
-	if waitErr != nil {
-		var ee *exec.ExitError
-		if errors.As(waitErr, &ee) {
-			code = ee.ExitCode()
+	if jsonOut {
+		// 父进程的 stdout 只写一个 JSON 对象。非等待模式尚无子进程退出码;
+		// 等待模式只在 Wait 后写,包括真实的 exit 0。子进程输出仍进日志。
+		report := struct {
+			PID  int    `json:"pid"`
+			Log  string `json:"log"`
+			Wait bool   `json:"wait"`
+			Exit *int   `json:"exit,omitempty"`
+		}{PID: pid, Log: logFile.Name(), Wait: wait}
+		if wait {
+			report.Exit = &code
 		}
-		// Wait() 返回非 ExitError 的失败、或 ExitCode() 给出非正值时,都没有可用的
-		// 真实码:两种都必须给一个确定的非零码,不能退化成 0(那正是本 issue 要消灭的形态)。
-		if code <= 0 {
-			code = 1
-		}
+		_ = json.NewEncoder(stdout).Encode(report)
 	}
-	fmt.Fprintf(stderr, "winbash: --detach --wait: 子进程 pid=%d 已结束,退出码=%d\n", pid, code)
 	return code
 }
 
