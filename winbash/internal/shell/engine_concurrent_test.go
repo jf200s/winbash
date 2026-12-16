@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"errors"
 	"os/exec"
 	"sync"
@@ -72,7 +73,7 @@ func TestConcurrentEngineStartAndRecovery(t *testing.T) {
 	if err := s.Close(); err != nil || !next.Dead() {
 		t.Fatalf("会话关闭后仍持有活动引擎: %v", err)
 	}
-	if conn, err := s.psEngine(); conn != nil || err == nil {
+	if conn, err := s.psEngine(context.Background()); conn != nil || err == nil {
 		t.Fatal("会话已关闭,迟到的调用不应再拉起引擎")
 	}
 }

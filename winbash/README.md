@@ -57,6 +57,7 @@ go build -o winbash.exe ./cmd/winbash
 | `-c` / `--script` | 要执行的脚本(也可以直接写位置参数:`winbash ls -l`)。**-c 后面的位置参数**按真 bash 语义绑成 $0/$1…(`winbash -c 'echo $0 $1' foo bar` 输出 `foo bar`,与 `bash -c` 及脚本文件路径的绑法一致;修之前它们被静默扔掉)。参数按参数传,引号与空格原样保留。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,不会顺带执行脚本 |
 | `--json` / `-j` | 输出类型化 JSON 数组。与 `--detach` 同用时,父进程 stdout 改为单个状态对象(`pid` / `log` / `wait`,等待时另带 `exit`),子进程的实际输出仍进日志。**是整次调用的开关,写在 `-c` 之前**。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,`--status` 的输出也不是 JSON |
 | `--serve` | 前台运行 daemon |
+| `--prewarm-pwsh` | 仅与 `--serve` 同用。后台提前启动一个 PowerShell 7 进程，占用相应内存，不阻塞监听。默认及自动拉起时不预热。见下文 |
 | `--stop` / `--status` | 停掉 / 查看 daemon(都不会把它拉起来)。两者都有 **5 s 上限**(`client.manageTimeout`),但那是**最后的保险**,不是常态:并发化之后它们**不再排队** —— op 分派在会话队列**之前**(见 `daemon.handleConn`),所以 daemon 正被一条长命令占着时它们仍会**立刻**返回真状态。5 s 只在 daemon 卡在关停这类极端情况下才兑现(端到端测试 `TestManageCommandsDoNotQueueBehindLongCommand` 钉着「忙时立刻返回」)。**`--stop` 的执行语义**:先把监听关掉、端口文件删掉(client 收到 OK 时 daemon 已经"消失"),再给正在跑的命令 **5 s 宽限**(`daemon.stopGrace`)让它收尾,到点仍在跑的会被取消 |
 | `--endpoint` | 端口文件路径,默认 `%TEMP%\winbash-<用户名>.port`(按用户名区分,同机多用户不互踩)。文件里是**两行**:地址 + 随机 token |
 | `--idle` | 空闲多久后 daemon 退出,默认 `30m`(`0` = 永不) |
@@ -184,6 +185,17 @@ winbash: client: daemon 没有协议版本(它是旧版),与本端(5)不兼容
 | `WINBASH_SESSION` | winbash **自己**派给 ③ 层子进程的标记,用来识别嵌套调用。使用者不该设它 | 不设 |
 | `WINBASH_CMD_SHELL` | 认不出的 `.cmd`/`.bat` 是否交 `cmd /c` 代跑(代价:参数经 cmd 重新解析) | **关** |
 | `WINBASH_BENCH` | `go test ./cmd/winbash/ -run Latency` 是否跑延迟报告 | 关 |
+
+## 可选的 PowerShell 预热
+
+希望第一条 ② 层命令省去冷启动时，在单独的终端运行 `winbash --serve --prewarm-pwsh`。
+预热只做握手，不创建会话。第一条使用 ② 层的请求（含具名、`--fresh`）独占这一个进程；
+如果握手还没完成，请求会等它，仍受请求超时约束。其他会话按需启动自己的引擎，不共享状态，也不补充预热进程。
+预热失败不会阻止 daemon 提供服务，真正需要 ② 层时再按原逻辑尝试启动。未被领取的进程会在 `--stop` 或 `--idle` 退出时回收。
+
+`winbash --status` 的 `engine=warm` 表示有待领取的引擎（另列 `prewarm_pid=`）或已有会话报告引擎已启动；
+`cold` 包括尚未启动和预热中；没有热引擎且启动失败时为 `failed`。忙碌会话取上次完成的快照，
+具体会话请看原有的 `pwsh=` 行。只有 `prewarm_pid=` 表示下一个新会话可直接领取。
 
 ## 四层路由
 

@@ -23,7 +23,7 @@ type jsonCallKey struct{}
 // 边界。一次请求内复用同一个 Session 的引擎；不用脚本函数、cwd、stdin 或重定向。
 func (s *Session) RunJSONBatch(ctx context.Context, script string) (string, int, []string) {
 	return runJSONBatch(ctx, script, func(args []string, out, errw io.Writer) int {
-		conn, err := s.psEngine()
+		conn, err := s.psEngine(ctx)
 		if err != nil {
 			fmt.Fprintln(errw, errs.Errorf(args[0], err.Error(), "确认 PowerShell 7（pwsh）可用"))
 			return errs.ExitError

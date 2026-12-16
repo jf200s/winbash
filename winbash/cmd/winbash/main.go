@@ -106,6 +106,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&jsonOut, "j", false, "输出类型化 JSON(同 --json)")
 	jsonBatch := fs.Bool("json-batch", false, "将 -c 中顺序执行的 ② 层只读查询输出为单个 JSON 文档")
 	fs.BoolVar(&serve, "serve", false, "前台运行 daemon")
+	prewarm := fs.Bool("prewarm-pwsh", false, "仅与 --serve 同用:后台预热一个 PowerShell 7 引擎")
 	fs.BoolVar(&stop, "stop", false, "停止 daemon")
 	fs.BoolVar(&status, "status", false, "打印 daemon 状态")
 	fs.BoolVar(&fresh, "fresh", false, "这条命令跑在一次性会话里:之前的变量/set -e/trap/cwd 影响不到它,它也不影响后面的命令")
@@ -267,6 +268,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if explicit["prewarm-pwsh"] && !serve {
+		fmt.Fprintln(stderr, "winbash: --prewarm-pwsh 只能与 --serve 同用")
+		return 2
+	}
 	if serve {
 		var ready func() error
 		if os.Getenv(client.AutoServeEnv) == "1" && stderr == os.Stderr {
@@ -276,7 +281,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			}
 			ready = detachStartupStderr
 		}
-		if err := daemon.ServeWithStartupHook(endpoint, idle, daemon.DefaultReadTimeout, ready); err != nil {
+		opts := daemon.Options{Ready: ready, PrewarmPwsh: *prewarm}
+		if err := daemon.ServeWithOptions(endpoint, idle, daemon.DefaultReadTimeout, opts); err != nil {
 			if ready != nil {
 				stderr = os.Stderr // startup failure uses the pipe; later errors use NUL.
 			}
