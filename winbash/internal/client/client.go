@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"winbash/internal/ipc"
+	"winbash/internal/scriptbatch"
 	"winbash/internal/shell"
 )
 
@@ -97,6 +98,9 @@ func Session(name string) Option { return func(r *ipc.Request) { r.Session = nam
 // 必须原样活到 $1,拼接做不到。
 func Args(args ...string) Option { return func(r *ipc.Request) { r.Args = args } }
 
+// ScriptBatch 顺序执行 Script 中的脚本数组，不能再把 stdin 转交给脚本。
+func ScriptBatch() Option { return func(r *ipc.Request) { r.Op = ipc.OpScriptBatch } }
+
 // JSONBatch 让一批结构化查询共用一次请求和一个超时预算。它不消费标准输入，也不切目录。
 func JSONBatch() Option {
 	return func(r *ipc.Request) { r.Op, r.JSON, r.Cwd = ipc.OpJSONBatch, true, "" }
@@ -125,6 +129,9 @@ func RunTimeout(endpoint, script, cwd string, jsonOut bool, timeout, idle time.D
 	for _, o := range opts {
 		o(&req)
 	}
+	if req.Op == ipc.OpScriptBatch && (len(req.Args) != 0 || req.JSON) {
+		return ipc.Response{Exit: 2, Errors: []string{"client: --batch 不接受 --json 或位置参数"}}, nil
+	}
 	if req.Op == ipc.OpJSONBatch && len(req.Args) > 0 {
 		return ipc.Response{Exit: 2, Errors: []string{"client: --json-batch 不接受位置参数"}}, nil
 	}
@@ -134,7 +141,7 @@ func RunTimeout(endpoint, script, cwd string, jsonOut bool, timeout, idle time.D
 		// 把 foo 静默丢掉,与主路径是同一个 bug。
 		return runLocal(req, timeout)
 	}
-	if req.Op != ipc.OpJSONBatch && stdinIsStream() {
+	if req.Op == "" && stdinIsStream() {
 		req.StdinMode = ipc.StdinStream
 		req.StdinLen = ipc.StdinUntilEOF // 管道输入没有确定长度,读到半侧关闭为止
 	}
@@ -1162,7 +1169,7 @@ func runLocal(req ipc.Request, timeout time.Duration) (ipc.Response, error) {
 	// 路径也要求上游先给 EOF(上游不给就挂住),与主路径同样的毛病分叉两处。
 	// 这支 goroutine 不 join —— 嵌套是一次性会话,Run 返回后 closeStdin 关掉读端,
 	// 写端下次 Write 就失败(Windows 上是 Errno 232),它自己退出;进程也要退了。
-	if req.Op != ipc.OpJSONBatch && stdinIsStream() {
+	if req.Op == "" && stdinIsStream() {
 		if pw, perr := sess.StdinPipe(); perr == nil {
 			go func() {
 				_, _ = io.Copy(pw, os.Stdin)
@@ -1187,6 +1194,12 @@ func runLocal(req ipc.Request, timeout time.Duration) (ipc.Response, error) {
 	var errs []string
 	if req.Op == ipc.OpJSONBatch {
 		out, exit, errs = sess.RunJSONBatch(ctx, req.Script)
+	} else if req.Op == ipc.OpScriptBatch {
+		scripts, err := scriptbatch.Parse(req.Script)
+		if err != nil {
+			return ipc.Response{Exit: 2, Errors: []string{"client: " + err.Error()}}, nil
+		}
+		out, exit, errs = scriptbatch.Run(ctx, scripts, sess.Run)
 	} else {
 		out, exit, errs = sess.RunArgs(ctx, req.Script, req.Args, req.JSON)
 	}

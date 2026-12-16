@@ -26,6 +26,7 @@ import (
 
 	"winbash/internal/client"
 	"winbash/internal/ipc"
+	"winbash/internal/scriptbatch"
 	"winbash/internal/shell"
 )
 
@@ -544,6 +545,13 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 		// 是为了让下面那个 default 能真的把「不认识的 op」拦住 ——
 		// 原先没有 default,op="restart" 这类值会静默落到执行路径上(实测过)。
 
+	case ipc.OpScriptBatch:
+		if req.JSON || len(req.Args) != 0 || req.StdinLen != 0 || (req.StdinMode != "" && req.StdinMode != ipc.StdinNone) {
+			_ = writeResponse(conn, ipc.Response{Exit: 2, Errors: []string{"daemon: --batch 不接受 --json、位置参数或脚本 stdin"}})
+			closeConnGracefully(conn)
+			return
+		}
+
 	case ipc.OpJSONBatch:
 		// 与普通执行请求一样鉴权、验版本、进会话队列，不能借这里绕过 FIFO。
 		if len(req.Args) > 0 || req.Cwd != "" || (req.StdinMode != "" && req.StdinMode != ipc.StdinNone) {
@@ -879,6 +887,17 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 	ctx, cancel := j.executionContext(d.stopCtx)
 	defer cancel()
 
+	// 即使不是官方 client 发来的请求，也要在 cd 或执行首条脚本前检查整个批次。
+	var scripts []string
+	if req.Op == ipc.OpScriptBatch {
+		var err error
+		scripts, err = scriptbatch.Parse(req.Script)
+		if err != nil {
+			fail(2, "daemon: "+err.Error())
+			return
+		}
+	}
+
 	// note 收集"不影响主流程、但使用者必须知道"的错误行。
 	var note []string
 
@@ -959,6 +978,8 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 	var errs []string
 	if req.Op == ipc.OpJSONBatch {
 		out, exit, errs = execSess.RunJSONBatch(ctx, req.Script)
+	} else if req.Op == ipc.OpScriptBatch {
+		out, exit, errs = scriptbatch.Run(ctx, scripts, execSess.Run)
 	} else {
 		out, exit, errs = execSess.RunArgs(ctx, req.Script, req.Args, req.JSON)
 	}
