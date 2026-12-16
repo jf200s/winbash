@@ -1,6 +1,6 @@
 // 持久会话 EXIT trap 的触发时机:**每条命令收尾都触发一次**,不是只在会话真正退出时。
 //
-// 这是**现状钉子**(2026-10-31),不是对理想语义的背书。实测(同一 Session 先后三次 Run):
+// 这是会话语义的回归测试(#6)。同一 Session 先后三次 Run:
 //
 //	Run1 `trap 'echo BYE' EXIT; echo armed` → armed + BYE
 //	Run2 `echo second`                     → second + BYE
@@ -13,9 +13,9 @@
 // (third_party/mvdan-sh/interp/api.go:1046-1049,注释原文
 // 「Running an entire file implies an exit」)—— 持久 runner + 会话复用,于是每条命令一次。
 //
-// 「每条命令触发一次」还是「只在会话结束时触发一次」是会话语义级取舍,待
-// docs/superpowers 的会话语义专项设计裁决;在那之前谁改了触发时机(不管改成
-// 只在退出时触发,还是反过来),这条测试先红。另见 internal/daemon/fresh_test.go
+// 会话语义设计已选择维持现状:复用状态,但每次脚本执行都有自己的收尾。
+// 见 docs/superpowers/specs/2026-10-31-winbash-session-semantics-design.md §1,
+// 另见 internal/daemon/fresh_test.go
 // 的 TestFreshDoesNotInheritTrap(端到端侧:trap 跨命令持久 + --fresh 不继承)。
 //
 // 断言用 Contains 不逐字节相等:trap 输出与脚本输出的相对顺序、空行细节都来自
@@ -47,7 +47,7 @@ func TestExitTrapFiresOnEveryPersistentCommand(t *testing.T) {
 		}
 		if !strings.Contains(out, "BYE") {
 			t.Fatalf("第 %d 条命令(%q)的输出没有 BYE:现状是每条命令收尾都触发 EXIT trap"+
-				"(现状钉子,语义取舍见会话语义专项设计);out=%q errs=%v", i+1, r.script, out, errs)
+				"(见会话语义设计 §1);out=%q errs=%v", i+1, r.script, out, errs)
 		}
 	}
 }
