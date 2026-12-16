@@ -65,17 +65,31 @@ func decodeRecords(raw string) ([]map[string]any, error) {
 
 	if strings.HasPrefix(s, "{") {
 		var one map[string]any
-		if err := json.Unmarshal([]byte(s), &one); err != nil {
+		if err := decodeRecordJSON(s, &one); err != nil {
 			return nil, fmt.Errorf("② 层的返回值不是合法 JSON: %w", err)
 		}
 		return []map[string]any{one}, nil
 	}
 
 	var items []map[string]any
-	if err := json.Unmarshal([]byte(s), &items); err != nil {
+	if err := decodeRecordJSON(s, &items); err != nil {
 		return nil, fmt.Errorf("② 层的返回值不是 JSON 数组: %w", err)
 	}
 	return items, nil
+}
+
+// 用 json.Number 保留 pwsh 给出的整数，尤其是超过 2^53 的注册表 QWORD。
+// Decoder 能读连续的 JSON 值；这里仍要求一帧恰好一份文档，不能丢掉尾随内容。
+func decodeRecordJSON(s string, dst any) error {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("JSON 后有多余内容")
+	}
+	return nil
 }
 
 // renderRecords 按**固定列序**把记录渲染成 TSV 或 JSON。
@@ -137,8 +151,7 @@ func pipeClosedIsOK(err error) error {
 // cellString 把一个值渲染成一个 TSV 单元格。
 //
 // 两处刻意的处理:
-//   - 数字走 strconv 而不是 fmt.Sprint:JSON 解出来的是 float64,fmt.Sprint 在
-//     大数/整数上会给出 "1e+06" 这类形态,而「值必须无歧义」是本项目的底线。
+//   - 整数字面量直接输出，不能绕道 float64；小数和指数仍沿用原来的定点格式。
 //   - 值里的 Tab/换行替换成空格:TSV 的结构(一行一条记录、Tab 分列)优先于极端值。
 //     需要原值就走 --json(那边是 JSON 转义,不受此限)。这不是静默改写,是取舍,
 //     而且服务名/注册表值里出现 Tab 本身就不是合法输入。
@@ -156,6 +169,11 @@ func cellString(v any) string {
 	case float64:
 		return strconv.FormatFloat(t, 'f', -1, 64)
 	case json.Number:
+		if strings.ContainsAny(t.String(), ".eE") {
+			if f, err := t.Float64(); err == nil {
+				return strconv.FormatFloat(f, 'f', -1, 64)
+			}
+		}
 		return t.String()
 	case []any:
 		// 多值类型(REG_MULTI_SZ)与二进制(REG_BINARY)在这里落地。
