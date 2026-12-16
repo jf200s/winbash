@@ -76,6 +76,11 @@ const (
 	StdinUntilEOF = -1
 )
 
+// OpJSONBatch 用独立 op 表达只读批量查询，不改已有请求字段。旧 daemon
+// 会拒绝未知 op，而不是把整批静默降级为普通脚本。Script 携带查询列表，
+// Out 是一份 {ok,exit,results:[{exit,rows}],errors} 文档，Errors 仍供 stderr 用。
+const OpJSONBatch = "json-batch"
+
 // Request 是客户端发给 daemon 的一条请求。
 type Request struct {
 	// Proto 是发端的协议版本。daemon 收到与 ProtoVersion 不符的值会响亮报错,

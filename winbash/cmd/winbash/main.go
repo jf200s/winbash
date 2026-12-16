@@ -102,6 +102,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&script, "script", "", "要执行的脚本(同 -c)")
 	fs.BoolVar(&jsonOut, "json", false, "输出类型化 JSON")
 	fs.BoolVar(&jsonOut, "j", false, "输出类型化 JSON(同 --json)")
+	jsonBatch := fs.Bool("json-batch", false, "将 -c 中顺序执行的 ② 层只读查询输出为单个 JSON 文档")
 	fs.BoolVar(&serve, "serve", false, "前台运行 daemon")
 	fs.BoolVar(&stop, "stop", false, "停止 daemon")
 	fs.BoolVar(&status, "status", false, "打印 daemon 状态")
@@ -181,6 +182,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// 报用法错误,而不是默默忽略 —— 静默忽略会让人以为会话隔离生效了。
 	if sessionGiven && (serve || stop || status) {
 		fmt.Fprintln(stderr, "winbash: --session 只用于执行脚本,不能与 --serve/--stop/--status 同用")
+		return 2
+	}
+
+	if *jsonBatch && (serve || stop || status || detach || len(fs.Args()) > 0 ||
+		(!explicit["c"] && !explicit["script"]) || ((explicit["json"] || explicit["j"]) && !jsonOut)) {
+		fmt.Fprintln(stderr, "winbash: --json-batch 需要 -c/--script，不能与管理操作、--detach、位置参数或 --json=false 同用")
 		return 2
 	}
 
@@ -322,6 +329,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var opts []client.Option
+	if *jsonBatch {
+		opts = append(opts, client.JSONBatch())
+	}
 	if fresh {
 		opts = append(opts, client.Fresh())
 	}
@@ -346,7 +356,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	// 直接写字节,不走 string —— 保证二进制输出不被改写。
 	if len(resp.Out) > 0 {
-		_, _ = stdout.Write(resp.Out)
+		n, err := stdout.Write(resp.Out)
+		if *jsonBatch && (err != nil || n < len(resp.Out)) {
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+			fmt.Fprintln(stderr, "winbash: --json-batch 输出未写完:", err)
+			if resp.Exit == 0 {
+				resp.Exit = 1
+			}
+		}
 	}
 	for _, e := range resp.Errors {
 		fmt.Fprintln(stderr, e)

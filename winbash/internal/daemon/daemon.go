@@ -543,6 +543,14 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 		// 是为了让下面那个 default 能真的把「不认识的 op」拦住 ——
 		// 原先没有 default,op="restart" 这类值会静默落到执行路径上(实测过)。
 
+	case ipc.OpJSONBatch:
+		// 与普通执行请求一样鉴权、验版本、进会话队列，不能借这里绕过 FIFO。
+		if len(req.Args) > 0 || req.Cwd != "" || (req.StdinMode != "" && req.StdinMode != ipc.StdinNone) {
+			_ = writeResponse(conn, ipc.Response{Exit: 2, Errors: []string{"daemon: --json-batch 不接受位置参数、切目录或 stdin"}})
+			closeConnGracefully(conn)
+			return
+		}
+
 	default:
 		_ = writeResponse(conn, ipc.Response{
 			OK: false,
@@ -942,7 +950,14 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 	// req.Args 按参数传进来绑 $0/$1…(bash 对 `-c 's' name a` 与脚本文件都是同一
 	// 绑法,见 shell.RunArgs)。旧 daemon 不认识这个字段 —— 那正是 ProtoVersion 升到 5
 	// 后 CheckProto 会响亮拒绝的错配,不会走到这里静默丢参数。
-	out, exit, errs := execSess.RunArgs(ctx, req.Script, req.Args, req.JSON)
+	var out string
+	var exit int
+	var errs []string
+	if req.Op == ipc.OpJSONBatch {
+		out, exit, errs = execSess.RunJSONBatch(ctx, req.Script)
+	} else {
+		out, exit, errs = execSess.RunArgs(ctx, req.Script, req.Args, req.JSON)
+	}
 
 	// Run 一返回就回收喂入 goroutine。**顺序不能改**:Run 内部的 defer 已经关掉
 	// 读端并换回 /dev/null,但那支 goroutine 可能还卡在 conn.Read 上 ——

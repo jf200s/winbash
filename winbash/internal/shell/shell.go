@@ -371,6 +371,9 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 		return nil
 
 	case layerWinmgmt:
+		if calls, ok := ctx.Value(jsonCallKey{}).(*atomic.Int64); ok {
+			calls.Add(1)
+		}
 		conn, err := s.psEngine()
 		if err != nil {
 			fmt.Fprintln(hc.Stderr, errs.Errorf(args[0], err.Error(),
@@ -1334,6 +1337,11 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 		defer func() { s.runner.Params = oldParams }()
 	}
 
+	var calls *atomic.Int64
+	if jsonOut {
+		calls = new(atomic.Int64)
+		ctx = context.WithValue(ctx, jsonCallKey{}, calls)
+	}
 	runErr := s.runner.Run(ctx, prog)
 
 	if runErr != nil {
@@ -1346,6 +1354,9 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 	}
 
 	errs = nonEmptyLines(s.errBuf.String())
+	if calls != nil && calls.Load() > 1 {
+		errs = append(errs, "警告: --json 只保证单条 ② 层命令的 JSON 格式；多条只读查询需要一个 JSON 文档时请用 --json-batch")
+	}
 	// 只有**不是** ExitStatus 的错误才追加:ExitStatus 是「命令跑完了、退出码非零」,
 	// 不是 winbash 自己的错误。早先这里会把 mvdan/sh 的 "exit status 1" 当错误行附上去,
 	// 于是 `grep 无匹配`、`exit 3` 这类再正常不过的结果都背了一行噪音(bash 不会这样打)。
