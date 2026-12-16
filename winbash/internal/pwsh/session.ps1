@@ -13,9 +13,8 @@
 # out 一律是 JSON 文本(见文件末尾的包装段),具体怎么渲染由 Go 侧决定 ——
 # 这一层只负责「拿到干净的值」,不负责好看。
 #
-# 约定:② 层的脚本不得用 Write-Host / Write-Output 直接写主机流。
-# 那会与本协议的帧交错,污染后续所有响应。脚本应该把对象 return 出来。
-# Go 侧对此有防线(帧长不合理即判定连接失效并报错),但最好是不要发生。
+# Write-Output 走成功流；Write-Host 经信息流收回文本，不占用帧通道。
+# $Host.UI.Write* 等直接主机写入不走信息流，仍须用原生 pwsh 的全路径。
 
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
@@ -149,7 +148,18 @@ while ($true) {
             try {
                 # dot-source 进当前作用域,变量才会跨调用保持 —— 这正是常驻的意义。
                 $__wb_sb = [scriptblock]::Create([string]$__wb_req.script)
-                $__wb_out = . $__wb_sb
+                # 在脚本块外合并信息流，既不改写脚本文本，也不把 PSHost 的颜色、
+                # 时间戳等元数据混进输出。每次 Write-Host 对应一条字符串，不模拟终端。
+                # 普通信息记录不是结果；一元逗号保留 -NoEnumerate 输出的数组形状。
+                $__wb_out = . $__wb_sb 6>&1 | ForEach-Object {
+                    if ($_ -is [System.Management.Automation.InformationRecord]) {
+                        if ($_.MessageData -is [System.Management.Automation.HostInformationMessage]) {
+                            $_.MessageData.Message
+                        }
+                    } else {
+                        ,$_
+                    }
+                }
             } catch {
                 # 终止性错误,例如 throw 或 -ErrorAction Stop。
                 $__wb_terminating = $_.Exception.Message

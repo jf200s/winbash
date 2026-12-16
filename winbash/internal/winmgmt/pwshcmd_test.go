@@ -439,3 +439,20 @@ func TestPwshScriptWithRequiresRuns(t *testing.T) {
 		t.Fatalf("out=%q(想要一行 requires-ok)", out)
 	}
 }
+
+// ② 层仍须按原有 TSV/JSON 契约渲染，而不是转储 InformationRecord。
+func TestPwshWriteHostReturnsText(t *testing.T) {
+	conn := startTestPwsh(t)
+	for _, tc := range []struct {
+		json bool
+		want string
+	}{
+		{false, "hi\n7\n"},
+		{true, "[\"hi\",7]\n"},
+	} {
+		out, stderr, exit := runPwshCmd(t, conn, tc.json, "-c", "Write-Host hi; Write-Output 7")
+		if exit != 0 || stderr != "" || out != tc.want {
+			t.Fatalf("json=%t: exit=%d stdout=%q stderr=%q，期望 %q", tc.json, exit, out, stderr, tc.want)
+		}
+	}
+}
