@@ -790,13 +790,16 @@ Windows 上的 `go test ./...` 全部成功后，另有 `coverage.out` 和按函
 
 ### 验收：中文路径下的 Git Bash 探测
 
-在已使用 OEM CP936 的 Windows 上，从 `winbash/` 运行下面两条。无需修改系统区域设置、控制台代码页或注册表：
+在已使用 OEM CP936 的 Windows 上，从 `winbash/` 的 Git Bash 运行：
 
-```powershell
-go test ./internal/winprobe -run '^TestDecodeProbeOutput$' -count=1 -v
-go test ./internal/shell -run '^TestBuildSearchPathFindsChineseGitViaWhereOnCP936$' -count=1 -v
+```bash
+bash ./smoke-cp936.sh
 ```
 
-- 第一条用固定的 CP936 字节验证解码，在其他 Windows 代码页上也能运行。
-- 第二条在临时的 `工具\Git` 下创建占位文件，调用系统 `where.exe`，验证实际搜索路径的首项是该临时安装的 `usr\bin`。占位文件不会被执行；非 CP936 环境会显示 `SKIP`，不算通过这条实测。
+脚本先验证固定的 CP936 字节样本，再分别用系统 `where.exe` 验证命令搜索和 MSYS 挂载。
+后两项在临时的 `工具\Git` 下创建占位文件，只做查找，不执行它们；不修改系统区域设置、控制台代码页或注册表。
+两项都会记录 OEM、调用方控制台输出代码页和系统 ACP；ACP 仅供诊断，并不参与猜码。
+
+- **验收通过**要求三项都实际 `PASS`。搜索路径首项必须是临时安装的 `usr\bin`，`/usr/bin`、`/bin` 和安装根映射也必须指向该安装。任一测试失败、未找到或 `SKIP`，脚本均以非零退出。
+- 普通 `go test ./...` 在 OEM 不是 936 或已有控制台且其输出代码页不是 936 时会跳过两项实测。仅切换控制台代码页不能代替 OEM CP936。其他 Windows 可单独运行 `go test ./internal/winprobe -run '^TestDecodeProbeOutput$' -count=1 -v`，但这只验证解码样本。
 - 如果手边已有装在中文目录的 Git for Windows，可另用 `where.exe git` 与 `reg query HKLM\SOFTWARE\GitForWindows /v InstallPath` 核对探测来源；如果是仅当前用户安装，把 `HKLM` 换成 `HKCU`。若标准安装目录先命中，不要把结果算作动态探测验证。
