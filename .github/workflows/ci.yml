@@ -1,4 +1,4 @@
-# 全量质量门禁:go vet + go test + Git Bash 端到端 smoke,单 job 固化。
+# 全量质量门禁:go vet + go test + Git Bash 端到端 smoke + ARM64 交叉编译。
 #
 # - 只有 windows:测试依赖 Windows 服务/注册表/icacls/daemon 拉起,其它平台跑不了。
 # - 不设 GOPROXY:开发机用 goproxy.cn 是因为 proxy.golang.org 本机不通;
@@ -19,6 +19,8 @@ jobs:
   gate:
     name: vet + test + smoke (windows)
     runs-on: windows-latest
+    # 最近 5 次 CI 各耗时约 1–2 分钟;给冷缓存、runner 波动及新增交叉编译留余量。
+    timeout-minutes: 15
     defaults:
       run:
         shell: bash
@@ -47,4 +49,9 @@ jobs:
       # 用 `bash ./` 而非 `./`:脚本在 git 里没有可执行位(100644)
       - name: smoke(端到端回归,自带隔离端点)
         shell: bash
+        timeout-minutes: 5
         run: bash ./smoke-gitbash.sh
+
+      # 只检查编译,不运行 ARM64 程序。架构仅在这一步生效,不覆盖 smoke 用的 winbash.exe。
+      - name: Windows ARM64 交叉编译(不运行)
+        run: GOOS=windows GOARCH=arm64 go build ./...

@@ -31,10 +31,10 @@ func TestSysOverviewIncludesOsAndMemory(t *testing.T) {
 func TestSysDiskReportsRawByteSizes(t *testing.T) {
 	conn := startTestPwsh(t)
 	var out bytes.Buffer
-	Sys(context.Background(), conn, []string{"disk"}, false, &out, io.Discard)
-	if strings.Contains(out.String(), "GB") || strings.Contains(out.String(), "MB") {
-		t.Fatalf("human unit leaked into default output: %q", out.String())
+	if code := Sys(context.Background(), conn, []string{"disk"}, false, &out, io.Discard); code != 0 {
+		t.Fatal(code)
 	}
+	checkDiskRows(t, strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n"))
 }
 
 func TestSysJSONIsTyped(t *testing.T) {
@@ -100,23 +100,28 @@ func TestSysDiskHasFixedColumns(t *testing.T) {
 	if code := Sys(context.Background(), conn, []string{"disk", "--header"}, false, &out, io.Discard); code != 0 {
 		t.Fatal(code)
 	}
-	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
 	if lines[0] != "Device\tTotalBytes\tFreeBytes" {
 		t.Fatalf("header: %q", lines[0])
 	}
-	if len(lines) < 2 {
+	checkDiskRows(t, lines[1:])
+}
+
+func checkDiskRows(t *testing.T, rows []string) {
+	t.Helper()
+	if len(rows) == 0 || rows[0] == "" {
 		t.Fatal("no volumes listed")
 	}
-	for _, l := range lines[1:] {
+	for _, l := range rows {
 		fields := strings.Split(l, "\t")
-		if len(fields) != 3 {
-			t.Fatalf("row is not 3 fields: %q", l)
+		if len(fields) != 3 || fields[0] == "" {
+			t.Fatalf("invalid disk row: %q", l)
 		}
-		if _, err := strconv.ParseInt(fields[1], 10, 64); err != nil {
-			t.Fatalf("TotalBytes is not an integer: %q", l)
+		if _, err := strconv.ParseUint(fields[1], 10, 64); err != nil {
+			t.Fatalf("TotalBytes is not an unsigned integer: %q", l)
 		}
-		if _, err := strconv.ParseInt(fields[2], 10, 64); err != nil {
-			t.Fatalf("FreeBytes is not an integer: %q", l)
+		if _, err := strconv.ParseUint(fields[2], 10, 64); err != nil {
+			t.Fatalf("FreeBytes is not an unsigned integer: %q", l)
 		}
 	}
 }
