@@ -25,6 +25,7 @@ import (
 
 	"winbash/internal/builtins"
 	"winbash/internal/errs"
+	"winbash/internal/procjob"
 	"winbash/internal/pwsh"
 	"winbash/internal/winmgmt"
 )
@@ -952,7 +953,13 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 	cmd.Stderr = tail
 	cmd.Env = envList(hc.Env, s.searchPath())
 
-	err := cmd.Run()
+	err, cleanupErr := procjob.Run(ctx, cmd)
+	if cleanupErr != nil {
+		fmt.Fprintf(hc.Stderr, "%s: 取消时无法确认后代进程已回收: %v\n", args[0], cleanupErr)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	if err == nil {
 		return nil
 	}
