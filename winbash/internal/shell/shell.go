@@ -58,8 +58,12 @@ type Session struct {
 
 	// engine 是 ② 层的常驻 pwsh,第一次真的用到才启动(见 psEngine)。
 	// engineErr 缓存启动失败,避免每次调用都重付一次启动超时。
-	engine    *pwsh.Conn
-	engineErr error
+	// 同一次 Run 内的管道段和后台命令会并发调用 psEngine。Conn 自身的锁只管
+	// 已建立的连接;这里仅串行化引擎生命周期,不带锁执行命令。
+	engineMu     sync.Mutex
+	engine       *pwsh.Conn
+	engineErr    error
+	engineClosed bool
 
 	// parser 是语法分析器,会话内复用。
 	// mvdan 明确文档化「Parse can be called more than once, but not concurrently」
@@ -1069,6 +1073,15 @@ func msysWithNoGlob(cur string) string {
 // 惰性是有意的:只跑 ① 层的会话(例如 `ls | grep x`)不该付那次 ~350ms 的启动成本。
 // 失败结果同样缓存 —— 否则 `svc list; svc status x` 会为同一个错误各等一次超时。
 func (s *Session) psEngine() (*pwsh.Conn, error) {
+	return s.getOrStartEngine(pwsh.Start)
+}
+
+func (s *Session) getOrStartEngine(start func() (*pwsh.Conn, error)) (*pwsh.Conn, error) {
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+	if s.engineClosed {
+		return nil, errors.New("pwsh: 会话已关闭")
+	}
 	if s.engine != nil {
 		// 引擎坏过一次就永远坏下去吗?不。帧失步(脚本写了主机流)或读写超时会让
 		// 这个 Conn **单向**失效,但它换一个全新进程就能恢复 —— 实测一句
@@ -1084,7 +1097,7 @@ func (s *Session) psEngine() (*pwsh.Conn, error) {
 	if s.engineErr != nil {
 		return nil, s.engineErr
 	}
-	conn, err := pwsh.Start()
+	conn, err := start()
 	if err != nil {
 		s.engineErr = err
 		return nil, err
@@ -1098,6 +1111,10 @@ func (s *Session) psEngine() (*pwsh.Conn, error) {
 // daemon 退出时必须调用:否则每重启一次 daemon 就留下一个常驻 pwsh 进程;
 // `exec 4>f` 这类 fd 表条目同理 —— 每个会话漏一个 *os.File。
 func (s *Session) Close() error {
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+	// 防止尚未进入 psEngine 的后台命令在收尾后重新拉起进程。
+	s.engineClosed = true
 	// fd 表(fd 3+)里的句柄:见 third_party/mvdan-sh/WINBASH-PATCH.md §5。
 	s.runner.CloseExtraFds()
 	if s.engine == nil {
@@ -1113,11 +1130,15 @@ func (s *Session) Close() error {
 // 「引擎起没起」是排错时第一个要问的问题:懒启动意味着一个只跑 ① 层的会话
 // 根本没有 pwsh 子进程,而使用者看到的只是"svc 很慢"。
 func (s *Session) EngineStatus() string {
+	s.engineMu.Lock()
+	conn, err := s.engine, s.engineErr
+	s.engineMu.Unlock()
+	// Calls 自己要拿连接锁,可能等正在运行的命令;此时不再持有 engineMu。
 	switch {
-	case s.engine != nil:
-		return fmt.Sprintf("pwsh=pid=%d calls=%d", s.engine.Pid(), s.engine.Calls())
-	case s.engineErr != nil:
-		return "pwsh=unavailable(" + s.engineErr.Error() + ")"
+	case conn != nil:
+		return fmt.Sprintf("pwsh=pid=%d calls=%d", conn.Pid(), conn.Calls())
+	case err != nil:
+		return "pwsh=unavailable(" + err.Error() + ")"
 	default:
 		return "pwsh=not-started"
 	}
