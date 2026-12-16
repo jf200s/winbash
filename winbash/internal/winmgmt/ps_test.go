@@ -130,6 +130,7 @@ func TestPsTooManyArgsExitsUsage(t *testing.T) {
 // 进程名子串去匹配,匹配不到给空列表 + exit 0(修前的实测行为),使用方
 // 会把「没有输出」读成「没有进程在跑」。每条断言三件事:退出码 2、错误
 // 点名原参数、怎么办里给得出 winbash 等价写法。
+// 下列拒绝路径传 nil:检查参数时不应启动查询。
 func TestPsClassicFlagsAreRejectedLoudly(t *testing.T) {
 	cases := []struct {
 		arg    string
@@ -145,9 +146,8 @@ func TestPsClassicFlagsAreRejectedLoudly(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.arg, func(t *testing.T) {
-			conn := startTestPwsh(t)
 			var errw bytes.Buffer
-			code := Ps(context.Background(), conn, []string{tc.arg}, false, io.Discard, &errw)
+			code := Ps(context.Background(), nil, []string{tc.arg}, false, io.Discard, &errw)
 			if code != errs.ExitUsage {
 				t.Fatalf("arg=%q code=%d want %d", tc.arg, code, errs.ExitUsage)
 			}
@@ -164,9 +164,8 @@ func TestPsClassicFlagsAreRejectedLoudly(t *testing.T) {
 // `-u 名字` 是经典 ps 按用户过滤的常见形态,第一个参数就该被拒,
 // 后面的名字不再参与解释。
 func TestPsUserFlagWithArgumentIsRejected(t *testing.T) {
-	conn := startTestPwsh(t)
 	var errw bytes.Buffer
-	code := Ps(context.Background(), conn, []string{"-u", "pwsh"}, false, io.Discard, &errw)
+	code := Ps(context.Background(), nil, []string{"-u", "pwsh"}, false, io.Discard, &errw)
 	if code != errs.ExitUsage {
 		t.Fatalf("code=%d want %d", code, errs.ExitUsage)
 	}
@@ -178,9 +177,8 @@ func TestPsUserFlagWithArgumentIsRejected(t *testing.T) {
 // 以 - 开头但不在经典旗标名单里的参数同样响亮拒绝(照未知参数路径),
 // 不静默当名字。
 func TestPsDashPrefixedUnknownFlagIsRejected(t *testing.T) {
-	conn := startTestPwsh(t)
 	var errw bytes.Buffer
-	code := Ps(context.Background(), conn, []string{"-z"}, false, io.Discard, &errw)
+	code := Ps(context.Background(), nil, []string{"-z"}, false, io.Discard, &errw)
 	if code != errs.ExitUsage {
 		t.Fatalf("code=%d want %d", code, errs.ExitUsage)
 	}

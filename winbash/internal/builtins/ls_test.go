@@ -378,10 +378,10 @@ func TestLsRejectsUnknownFlag(t *testing.T) {
 // 该怎么写"。bash 里的标准解法是 find,直接给出来。
 func TestLsRecursivePointsToFind(t *testing.T) {
 	for _, arg := range []string{"-R", "--recursive"} {
-		var errw bytes.Buffer
-		code := Ls(context.Background(), t.TempDir(), []string{arg}, io.Discard, &errw)
-		if code == 0 {
-			t.Errorf("%s: code=0,应当报用法错误", arg)
+		var out, errw bytes.Buffer
+		code := Ls(context.Background(), t.TempDir(), []string{arg}, &out, &errw)
+		if code != errs.ExitUsage || out.Len() != 0 {
+			t.Errorf("%s: code=%d stdout=%q; want usage error and empty stdout", arg, code, out.String())
 		}
 		if !strings.Contains(errw.String(), "find") {
 			t.Errorf("%s: 该指路到 find,got %q", arg, errw.String())
