@@ -522,3 +522,22 @@ func TestFindPwshFindsKnownInstallsWhenPathMisses(t *testing.T) {
 		t.Fatalf("findPwsh returned %q, which is neither an existing file nor the fallback name", p)
 	}
 }
+
+func TestPwshCanceledBeforeDispatchKeepsSession(t *testing.T) {
+	c := startConn(t)
+	if _, err := c.Run(t.Context(), "$x = 42; $env:WB_NEVER_SENT = 'keep'"); err != nil {
+		t.Fatal(err)
+	}
+	pid, calls := c.Pid(), c.Calls()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := c.RunInEnv(ctx, "", []string{"WB_NEVER_SENT=changed"}, "$x = -1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("应返回取消: %v", err)
+	}
+	if c.Dead() || c.Calls() != calls {
+		t.Fatal("未发送的请求不能废弃引擎或计入 Calls")
+	}
+	if out, err := c.RunInEnv(t.Context(), "", []string{"WB_PRESENT=1"}, "if ($env:WB_NEVER_SENT -eq 'keep') { $x }"); err != nil || strings.TrimSpace(out) != "42" || c.Pid() != pid {
+		t.Fatalf("未发送的请求不能影响后续命令: %q, %v", out, err)
+	}
+}

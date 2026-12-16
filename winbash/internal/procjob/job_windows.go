@@ -6,14 +6,16 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+	"unsafe"
 )
 
-// 沿用项目「唯一直接依赖 mvdan/sh」的约束，三个 Job API 只传整数和句柄。
+// 沿用项目「唯一直接依赖 mvdan/sh」的约束，用系统调用管理 Job。
 var (
 	kernel32     = syscall.NewLazyDLL("kernel32.dll")
 	createJob    = kernel32.NewProc("CreateJobObjectW")
 	assignJob    = kernel32.NewProc("AssignProcessToJobObject")
 	terminateJob = kernel32.NewProc("TerminateJobObject")
+	queryJob     = kernel32.NewProc("QueryInformationJobObject")
 )
 
 // Run 仅用于 ③ 层执行的外部命令；不包裹 daemon、常驻引擎或 --detach 的启动器。
@@ -23,7 +25,9 @@ func Run(ctx context.Context, cmd *exec.Cmd) (error, error) {
 
 type windowsJob syscall.Handle
 
-func newJob() (processJob, error) {
+func newJob() (processJob, error) { return newWindowsJob() }
+
+func newWindowsJob() (residentJob, error) {
 	// 不设 KILL_ON_JOB_CLOSE：正常结束只释放句柄，不能误杀有意独立存活的后代。
 	h, _, err := createJob.Call(0, 0)
 	if h == 0 {
@@ -54,3 +58,37 @@ func (j windowsJob) terminate() error {
 }
 
 func (j windowsJob) close() error { return syscall.CloseHandle(syscall.Handle(j)) }
+
+// Prepare 必须在每次发送执行帧之前调用。宿主不允许嵌套时，调用方可照常发帧，
+// 但取消只能终止引擎进程，不能沿用前一次的 Job。
+func (r *Resident) Prepare(p *os.Process) error {
+	return r.prepare(p, newWindowsJob)
+}
+
+func (j windowsJob) alone(p *os.Process) (bool, error) {
+	const jobObjectBasicAccountingInformation = 1
+	// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (winnt.h)
+	var info struct {
+		totalUserTime, totalKernelTime, thisPeriodUserTime, thisPeriodKernelTime int64
+		pageFaults, totalProcesses, activeProcesses, terminatedProcesses         uint32
+	}
+	if ok, _, err := queryJob.Call(uintptr(j), jobObjectBasicAccountingInformation,
+		uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info), 0); ok == 0 {
+		return false, fmt.Errorf("查询 Job: %w", err)
+	}
+	if info.activeProcesses != 1 {
+		return false, nil
+	}
+	// 只剩一个时还要确认它确实是引擎，而不是引擎意外退出后留下的旧进程。
+	var waitErr error
+	if err := p.WithHandle(func(h uintptr) {
+		var status uint32
+		status, waitErr = syscall.WaitForSingleObject(syscall.Handle(h), 0)
+		if waitErr == nil && status != uint32(syscall.WAIT_TIMEOUT) {
+			waitErr = os.ErrProcessDone
+		}
+	}); err != nil {
+		return false, err
+	}
+	return waitErr == nil, waitErr
+}
