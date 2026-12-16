@@ -1,0 +1,47 @@
+# 工程化抽查：仅手动触发，不替换 CI 门禁或发布工作流。
+name: Windows quality audit
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: winbash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: winbash/go.mod
+          cache-dependency-path: winbash/go.sum
+      - name: Report Go formatting differences (does not reformat)
+        id: gofmt
+        run: |
+          mkdir -p quality-audit
+          git ls-files -z -- '*.go' ':(exclude,glob)third_party/**' |
+            xargs -0 -r gofmt -l | tee quality-audit/gofmt.txt
+      - name: Run native Windows tests and collect coverage
+        run: |
+          go test ./... -count=1 -coverprofile=quality-audit/coverage.tmp
+          go tool cover -func=quality-audit/coverage.tmp > quality-audit/coverage-summary.tmp
+          mv quality-audit/coverage.tmp quality-audit/coverage.out
+          mv quality-audit/coverage-summary.tmp quality-audit/coverage-summary.txt
+      - name: Upload audit reports
+        if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: winbash-windows-quality-${{ github.sha }}
+          path: |
+            winbash/quality-audit/gofmt.txt
+            winbash/quality-audit/coverage.out
+            winbash/quality-audit/coverage-summary.txt
+          if-no-files-found: error
+          retention-days: 14
