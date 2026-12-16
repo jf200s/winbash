@@ -35,6 +35,27 @@ winbash --json -c 'sys mem'        # 类型化 JSON 输出
 
 ## 快速开始
 
+### 预编译包（Windows x64）
+
+无需安装 Go。登录 GitHub，在 [Actions → Windows package](https://github.com/jf200s/winbash/actions/workflows/windows-package.yml)
+选择目标提交的成功运行，下载 **Artifacts** 里的 `winbash-windows-amd64-…`，先解开外层包。
+在含内层 ZIP 和同名 `.sha256` 文件的目录执行：
+
+```powershell
+$zip = Get-Item .\winbash-windows-amd64-*.zip
+if (@($zip).Count -ne 1) { throw '请只保留一个版本的 ZIP' }
+$expected = ((Get-Content "$($zip.FullName).sha256" -Raw -ErrorAction Stop) -split '\s+')[0]
+if ((Get-FileHash $zip.FullName -Algorithm SHA256).Hash -ne $expected) { throw 'SHA256 不匹配' }
+Expand-Archive $zip.FullName -DestinationPath .\winbash-x64 -ErrorAction Stop
+.\winbash-x64\winbash.exe -c 'echo OK'
+```
+
+包内 `VERSION.txt` 记录完整提交和 Go 版本。仍需自行安装所用命令依赖的 PowerShell 7 和 Git for Windows。
+这是有保存期限的 Actions 产物，不是正式 Release；没有可用产物时，维护者可在上述工作流点
+**Run workflow**，通过测试和 Git Bash 冒烟检查后才会生成下载包，不会自动打 tag 或发布。
+
+### 源码构建
+
 ```bash
 cd winbash
 export GOPROXY=https://goproxy.cn,direct          # 必须:proxy.golang.org 在开发机上不通
