@@ -90,6 +90,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	fs := flag.NewFlagSet("winbash", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var forget string
+	fs.Func("forget-session", "释放一个空闲具名会话及其全部状态(不影响其他会话)", func(name string) error {
+		if name == "" || forget != "" {
+			return fmt.Errorf("必须且只能给一个非空会话名")
+		}
+		forget = name
+		return nil
+	})
 	fs.StringVar(&script, "c", "", "要执行的脚本")
 	fs.StringVar(&script, "script", "", "要执行的脚本(同 -c)")
 	fs.BoolVar(&jsonOut, "json", false, "输出类型化 JSON")
@@ -143,6 +151,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// 所以互斥校验的判据必须是「用户显式给了」,不是「值非空」。
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+
+	// 销毁状态必须是独立的显式动作;绝不把环境变量中的会话名当作目标。
+	if forget != "" {
+		delete(explicit, "forget-session")
+		delete(explicit, "endpoint")
+		if len(explicit) != 0 || fs.NArg() != 0 {
+			fmt.Fprintln(stderr, "winbash: --forget-session <名> 只能与 --endpoint 同用,不能同时执行脚本或其他管理动作")
+			return 2
+		}
+		if err := client.ForgetSession(endpoint, forget); err != nil {
+			fmt.Fprintln(stderr, "winbash:", err)
+			return 1
+		}
+		return 0
+	}
 	// --fresh 与 --no-state 是同一个变量的两个名字,任一出现都算显式。
 	freshGiven := explicit["fresh"] || explicit["no-state"]
 	sessionGiven := explicit["session"]

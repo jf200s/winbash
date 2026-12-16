@@ -62,6 +62,7 @@ go build -o winbash.exe ./cmd/winbash
 | `--session <名>` | 这条命令落到哪个**会话**。同名会话内严格 FIFO 串行、状态(变量 / 函数 / `set -e` / `trap`)照旧跨命令持久;不同名会话之间**真并行**。默认值取自环境变量 `WINBASH_SESSION_NAME`(并行子代理就不必每条命令都写这个 flag),空 = **默认会话**,与引入本选项之前完全等价。与 `--fresh` 不能同用(`exit 2`),也不能与 `--serve`/`--stop`/`--status` 同用(`exit 2`)。**嵌套调用里静默不生效**,见下文 |
 | `--detach` | 把 `-c`/`--script` 的脚本交给一个**脱离的** winbash 子进程执行,本进程立即返回:拉起 DETACHED_PROCESS + 独立进程组的子进程(父进程不 wait,脚本活过本次调用),子进程的 stdout+stderr 全部落进日志文件 `%TEMP%\winbash-detach-*.log`,父进程打出一行结果(含 pid 与日志完整路径)后 `exit 0`。**必须与 `-c`/`--script` 同用**(`exit 2`;位置参数不算),也不能与 `--serve`/`--stop`/`--status` 同用(`exit 2`)。透传给子进程的是「执行脚本」这条路的**显式**参数:`--json`/`--fresh`/`--session`/`--endpoint`/`--timeout`/`--idle` 与 `-c` 后的位置参数;没显式给的用各自的默认(`--endpoint` 默认端口文件没问题 —— daemon 常驻 30 分钟,脱离进程来得及接上)。脚本跑成什么样(语法错、daemon 不在、退出码)只看日志,父进程一律报成功 —— **要父进程回传子进程的真实退出码就加 `--wait`**。拉起失败(exe 消失、临时目录不可写)才是父进程的错误。详见下文「后台任务:`cmd &` 与 `--detach`」 |
 | `--wait` | 与 `--detach` 同用:父进程**等**脱离的子进程跑完,并把子进程的**真实退出码**原样带出去(脚本 `exit 7` → 父进程 7;语法错 → 与直接跑同码)。`Wait()` 返回非 `ExitError` 的失败、或 `ExitCode()` 给出非正值时给确定的非零码 `1`,绝不退化成 0。**必须与 `--detach` 同用**(`exit 2` + 三行式指路),重复给也 `exit 2`。不转发给子进程 |
+| `--forget-session <名>` | 只销毁指定的空闲具名会话，不会拉起 daemon；只能搭配 `--endpoint`。详见下方「会话级状态与当前限制」 |
 | bash 的启动选项 | `-noprofile` / `--norc` / `--noediting` / `--posix` / `-l` / `-i` **接受但无作用**。把 winbash 设成默认 shell 后,宿主/工具链会按 bash 的约定拼命令行(实测 `winbash.exe -noprofile -c …`),不接受它们就等于**一条命令都跑不了**。它们要求的都是"别做额外的事"(不读 profile/rc、无行编辑),而 winbash 本来就不读 profile、没有交互 REPL,所以行为上已经满足 —— 不存在被忽略的副作用。要求**额外行为**的选项(如 `-s` 从 stdin 读脚本)不在名单里,照旧按未知 flag 报错 `2` |
 
 ### 后台任务:`cmd &` 与 `--detach`
@@ -636,6 +637,11 @@ PATH 跟着**重派生**,Git Bash 的 `usr\bin` 恒在最前 —— `xargs` 等�
   测试里 3 条(`TestSessionsRunInParallel`)的硬上限是 1.8 s —— 串行会是约 3 s。
 - **具名会话上限 16 个**(默认会话不占名额),超了 `exit 1` 明确拒绝,**不回收**最久未用的那条:
   回收等于静默销毁状态,而状态正是这个会话存在的理由(`TestSessionLimitIsRejected`)。
+- **只释放一条**：先 `winbash --status` 查名字，确认不再需要后运行 `winbash --forget-session build`。
+  成功后该会话的变量、函数、目录、打开的文件描述符和常驻 pwsh 一并释放；同名再用会从头开始。
+  它不清空其他会话，不读取 `WINBASH_SESSION_NAME` 作为目标，也不自动回收。空名（默认会话）、重复参数
+  或混用其他动作返回 2；会话不存在、仍有运行或排队的请求、嵌套调用、daemon 不在线时返回 1。
+  若管理请求超时，先查 `--status` 再决定下一步，不要对可能已重建的同名会话盲目重试。
 - 每个会话一个独立 `shell.Session`;② 层的 pwsh 引擎是**按需**启动的,所以只用 ①/③ 层的会话
   不额外占内存,也不付那 ~350 ms。
 
