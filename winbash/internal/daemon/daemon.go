@@ -53,8 +53,24 @@ const DefaultReadTimeout = 5 * time.Second
 
 // job 是一次排队等某个会话执行的请求。
 type job struct {
-	req  ipc.Request
-	conn net.Conn
+	req      ipc.Request
+	conn     net.Conn
+	deadline time.Time // 收齐请求帧时就固定,会话初始化和排队不能重置它。零值表示不限时。
+}
+
+// 排队时只存截止时间,不启动计时器。真正执行时再派生可被 --stop 取消的 ctx。
+func (j job) executionContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if j.deadline.IsZero() {
+		return context.WithCancel(parent)
+	}
+	return context.WithDeadline(parent, j.deadline)
+}
+
+func checkDeadline(deadline time.Time) error {
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return fmt.Errorf("请求在执行前超时（含会话初始化和排队时间），脚本未执行")
+	}
+	return nil
 }
 
 // sessionEntry 是一个具名会话:一个独立 Session + 一条队列 + 一个 worker。
@@ -448,6 +464,7 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 		closeConnGracefully(conn)
 		return
 	}
+	received := time.Now()
 	// 请求已经读完,撤掉读预算:执行期间我们不从这条连接读东西,留着一个过期的
 	// deadline 只会在以后改成"边跑边读"时咬人。
 	_ = conn.SetReadDeadline(time.Time{})
@@ -531,8 +548,12 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 		return
 	}
 
+	j := job{req: req, conn: conn}
+	if req.TimeoutMS > 0 {
+		j.deadline = received.Add(time.Duration(req.TimeoutMS) * time.Millisecond)
+	}
 	// 空串就是默认会话,与引入 --session 之前完全等价。
-	e, err := d.pickSession(req.Session)
+	e, err := d.pickSession(req.Session, j.deadline)
 	if err != nil {
 		_ = writeResponse(conn, ipc.Response{
 			OK:     false,
@@ -548,7 +569,7 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 	// 必须走 submit(而不是裸 select + send):投递与"这条会话还在不在收"要在**同一个
 	// 临界区**里判断,否则 worker 可能在那两步之间退出并排空,于是 job 落进一个没有
 	// 接收者的缓冲队列 —— 那条连接再也拿不到响应,只能等 client 自己的超时。
-	if err := d.submit(e, job{req: req, conn: conn}); err != nil {
+	if err := d.submit(e, j); err != nil {
 		_ = writeResponse(conn, ipc.Response{
 			OK:     false,
 			Errors: []string{"daemon: " + err.Error()},
@@ -579,6 +600,9 @@ func (d *daemon) submit(e *sessionEntry, j job) error {
 	if e.stopped {
 		return fmt.Errorf("会话 %q 已停止接收请求(daemon 正在退出)", e.name)
 	}
+	if err := checkDeadline(j.deadline); err != nil {
+		return err
+	}
 	select {
 	case e.jobs <- j:
 		d.running++
@@ -598,12 +622,16 @@ func (d *daemon) submit(e *sessionEntry, j job) error {
 // 与六个 handler。在锁里做会把这代价压到所有连接上(包括 --status 与其他会话的记账)。
 // 代价是可能白建一份(别人抢先建了) —— 那种情况下面把它 Close 掉,它还没跑过任何
 // 命令、也没起 ② 层引擎,Close 是几微秒的事。
-func (d *daemon) pickSession(name string) (*sessionEntry, error) {
+func (d *daemon) pickSession(name string, deadline time.Time) (*sessionEntry, error) {
 	// 先快速看一眼:已有就直接用,不必白建。
 	d.mu.Lock()
 	if d.stopping {
 		d.mu.Unlock()
 		return nil, fmt.Errorf("daemon 正在退出")
+	}
+	if err := checkDeadline(deadline); err != nil {
+		d.mu.Unlock()
+		return nil, err
 	}
 	if e, ok := d.sessions[name]; ok {
 		e.lastUsed = time.Now()
@@ -633,10 +661,16 @@ func (d *daemon) pickSession(name string) (*sessionEntry, error) {
 		_ = sess.Close()
 		return nil, fmt.Errorf("daemon 正在退出")
 	}
+	// 建会话时可能要探测 Git Bash。预算耗尽就丢弃,不要白占一个具名会话槽。
+	if err := checkDeadline(deadline); err != nil {
+		d.mu.Unlock()
+		_ = sess.Close()
+		return nil, err
+	}
 	if existing, ok := d.sessions[name]; ok {
+		existing.lastUsed = time.Now()
 		d.mu.Unlock()
 		_ = sess.Close() // 白建的那份,还没用过
-		existing.lastUsed = time.Now()
 		return existing, nil
 	}
 
@@ -784,16 +818,20 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 		closeConnGracefully(conn)
 	}
 
-	// ctx 从 stopCtx 派生:--stop 要能取消在跑的请求,而 client 放弃**也不代表**
-	// daemon 该继续跑 —— 一条无限循环会一直占着这条会话,把同一会话里后续所有命令
-	// 饿死(实测第二条命令要等满自己的超时)。所以再叠一层请求自带的超时。
-	ctx, cancel := context.WithCancel(d.stopCtx)
-	defer cancel()
-	if req.TimeoutMS > 0 {
-		var c2 context.CancelFunc
-		ctx, c2 = context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond)
-		defer c2()
+	// 到期的 job 仍走上面的统一收尾,与 submit 的 running++ 一一配对。
+	// 直接比截止时间,不依赖定时器回调是否已经调度到。
+	expired := func() bool {
+		if err := checkDeadline(j.deadline); err != nil {
+			fail(1, "daemon: "+err.Error())
+			return true
+		}
+		return false
 	}
+	if expired() {
+		return
+	}
+	ctx, cancel := j.executionContext(d.stopCtx)
+	defer cancel()
 
 	// note 收集"不影响主流程、但使用者必须知道"的错误行。
 	var note []string
@@ -809,6 +847,9 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 	if req.Fresh {
 		execSess = shell.NewSession()
 		defer func() { _ = execSess.Close() }()
+		if expired() {
+			return
+		}
 	}
 
 	// 目录相同就跳过 cd,为什么安全:归一化(Windows 大小写不敏感 + 分隔符统一)相等时,
@@ -824,6 +865,9 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 		if _, exit, errs := execSess.Run(ctx, "cd "+shellQuote(req.Cwd), false); exit != 0 {
 			note = append(note, errs...)
 			note = append(note, fmt.Sprintf("client: 无法切换到 %s,已在原目录 %s 下执行", req.Cwd, execSess.Dir()))
+		}
+		if expired() {
+			return
 		}
 	}
 

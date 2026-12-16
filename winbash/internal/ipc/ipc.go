@@ -110,7 +110,8 @@ type Request struct {
 	// 可直接 f.Stat()),连同 client 侧的发送与测试一起加,并把 ProtoVersion 升一位。
 	StdinLen int64 `json:"stdin_len,omitempty"`
 
-	// TimeoutMS 是这次请求在 daemon 侧的执行上限(0 = 不设限)。
+	// TimeoutMS 是 daemon 收齐请求帧后,会话初始化、排队和执行共享的预算(0 = 不设限)。
+	// 只传时长,不传绝对时间:client 在编码前就开始计时,编码和传输的时间差不在这里。
 	//
 	// daemon 必须自己看这个值:client 断开并不会让解释器停下来,而请求是在**会话
 	// 队列**里串行执行的 —— 一条无限循环会一直占着**它那个会话**,把投给同一会话的
