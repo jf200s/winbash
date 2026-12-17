@@ -523,6 +523,29 @@ func TestFindPwshFindsKnownInstallsWhenPathMisses(t *testing.T) {
 	}
 }
 
+// 模拟已发出但没有回复的握手：截住帧，写时才取消，避免落入发送前的取消分支。
+type stalledPing struct {
+	io.Closer
+	cancel context.CancelFunc
+}
+
+func (w stalledPing) Write(p []byte) (int, error) {
+	w.cancel()
+	return len(p), nil
+}
+
+func TestPwshCanceledPingDoesNotRequireJob(t *testing.T) {
+	c := startConn(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.stdin = stalledPing{c.stdin, cancel}
+	c.job.Close() // 若误用 Prepare 或 Terminate，会报告 os.ErrClosed。
+	_, err := c.call(ctx, request{Op: "ping"})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, os.ErrClosed) || !c.Dead() {
+		t.Fatalf("握手取消应直接废弃引擎，不操作执行 Job: %v", err)
+	}
+}
+
 func TestPwshCanceledBeforeDispatchKeepsSession(t *testing.T) {
 	c := startConn(t)
 	if _, err := c.Run(t.Context(), "$x = 42; $env:WB_NEVER_SENT = 'keep'"); err != nil {

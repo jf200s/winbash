@@ -56,6 +56,10 @@ $child = [Diagnostics.Process]::Start($info)
 		t.Fatal(err)
 	}
 	defer syscall.CloseHandle(engine)
+	// 启动时的 ping 不应预占第一层 Job；本测试只有两个执行帧。
+	if _, err := c.job.Contains(uintptr(engine)); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("握手后不应有已启用的执行 Job: %v", err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	output, err := c.Run(ctx, start+"$child.Id")
@@ -67,6 +71,11 @@ $child = [Diagnostics.Process]::Start($info)
 		t.Fatal(err)
 	}
 	old := holdHandle(t, uint32(pid))
+	// 本机同一引擎、同一启动方式的继承对照；旧句柄必须在切到内层前查。
+	firstInherited, err := c.job.Contains(uintptr(old))
+	if err != nil && !errors.Is(err, os.ErrClosed) {
+		t.Fatal(err)
+	}
 	path := filepath.Join(t.TempDir(), "child.pid")
 	done := make(chan error, 1)
 	go func() {
@@ -112,8 +121,12 @@ $child = [Diagnostics.Process]::Start($info)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if firstInherited && !inherited {
+			t.Error("首帧后代继承了 Job，第二帧后代却不在已启用的 Job 中")
+		}
 	}
-	t.Logf("pwsh=%s, 本帧 Job 包含引擎=%v, 包含当前后代=%v", c.cmd.Path, armed, inherited)
+	t.Logf("pwsh=%s, 首帧后代继承=%v, 本帧 Job 包含引擎=%v, 包含当前后代=%v",
+		c.cmd.Path, firstInherited, armed, inherited)
 	cancel()
 	select {
 	case err := <-done:

@@ -307,8 +307,14 @@ func (c *Conn) call(ctx context.Context, req request) (response, error) {
 	if err := ctx.Err(); err != nil {
 		return response{}, fmt.Errorf("pwsh: 请求未发送: %w", err)
 	}
-	// 在引擎收到脚本之前完成分组，没有脚本已开始派生而尚未加入 Job 的窗口。
-	jobErr := c.job.Prepare(c.cmd.Process)
+	// ping 不执行用户脚本。握手时 pwsh 还在初始化，此时分组会把启动期后代
+	// 当作上一帧遗留，可能在前两个执行帧之间就耗尽两层 Job。
+	ping := req.Op == "ping"
+	var jobErr error
+	if !ping {
+		// 仍在发送执行帧前分组，不能等到脚本已开始派生。
+		jobErr = c.job.Prepare(c.cmd.Process)
+	}
 	if err := writeFrame(c.stdin, body); err != nil {
 		c.dead.Store(true)
 		return response{}, fmt.Errorf("pwsh: 写请求失败: %w%s", err, c.stderr.hint())
@@ -349,15 +355,18 @@ func (c *Conn) call(ctx context.Context, req request) (response, error) {
 		// 关闭放在后台:超时已经是调用方在等,再让它同步等 pwsh 退出(最多 closeBudget)
 		// 等于把「等待」翻倍。dead 已经置位,后续调用会立刻拿到明确错误。
 		c.dead.Store(true)
-		if jobErr == nil {
+		if !ping && jobErr == nil {
 			jobErr = c.job.Terminate()
 		}
-		if jobErr != nil {
+		if ping || jobErr != nil {
 			if err := c.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 				jobErr = errors.Join(jobErr, fmt.Errorf("直接终止引擎也失败: %w", err))
 			}
 		}
 		go func() { _ = c.Close() }()
+		if ping {
+			return response{}, fmt.Errorf("pwsh: 握手取消: %w", errors.Join(ctx.Err(), jobErr))
+		}
 		if jobErr != nil {
 			return response{}, fmt.Errorf("pwsh: 等待响应取消: %w (后代可能仍在运行: %w)", ctx.Err(), jobErr)
 		}
