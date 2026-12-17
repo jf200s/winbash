@@ -619,6 +619,22 @@ go test ./internal/shell/ -run '^$' -bench BenchmarkSessionRun -benchtime=200x
 与真 bash 相比的差异整表、连同测试覆盖档案(哪些差异有测试钉住、哪些只是弱覆盖),
 已原样搬到 **[已知差异与限制.md](已知差异与限制.md)**;下面保留会话状态与当前用法限制。
 
+### 常见写法对照:哪些不能等价替换
+
+下面这些写法会报用法错(`exit 2`)。winbash 不提供 `--compat`,也不会自动改写命令。
+按你要查的内容选替代写法,不要把第二列当成第一列的别名。
+
+| 被拒绝的写法 | 按意图改写 | 不能等价的部分 |
+|---|---|---|
+| `ps aux`、`ps -ef`、`ps -e` | 列全部进程用 `ps` | 只给 `PID`、`Name`、`MemoryBytes`,没有用户、CPU 占比或完整命令行 |
+| `ps -p 1234` | 查单个 PID 用 `ps 1234` | 不接受 PID 列表 |
+| `ps -u USER`、`ps -f`、`ps -l` | 内建 `ps` 无对应写法 | `ps USER` 按进程名子串查,不是按用户查;也没有全格式或长格式 |
+| `ls -R`、`ls --recursive` | 只要递归文件路径用 `find . -type f` | 不按目录分组,不列目录本身,会遍历点目录 |
+| `grep -rn x --include='*.go' .` | 只搜 Go 文件用 `find . -type f -name '*.go' -exec grep -nH -e x {} +` | `-exec` 调外部 grep,不是内建 grep;退出码来自 find,不能据此判断是否匹配 |
+| `sys mem --json` | 单次查询用 `winbash --json -c 'sys mem'` | `--json` 作用于整次调用,不能在脚本里只切换某条查询 |
+
+两条 `find` 示例需要 Git for Windows 的 GNU 工具。先用 `which find` 确认命中的不是 Windows 的 `find.exe`。
+
 ## 会话级状态与当前限制
 
 **会话级状态**(常驻会话的必然结果,不是 bug):`set -e`、`trap`、**变量**、**函数**都**跨命令持久**。
