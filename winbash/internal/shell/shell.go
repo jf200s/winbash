@@ -61,6 +61,7 @@ type Session struct {
 	// engineErr 缓存启动失败,避免每次调用都重付一次启动超时。
 	// 同一次 Run 内的管道段和后台命令会并发调用 psEngine。Conn 自身的锁只管
 	// 已建立的连接;这里仅串行化引擎生命周期,不带锁执行命令。
+	standby      *pwsh.WarmSlot
 	engineMu     sync.Mutex
 	engine       *pwsh.Conn
 	engineErr    error
@@ -237,15 +238,21 @@ const EnvNested = "WINBASH_SESSION"
 
 // NewSession 建立一个会话,初始工作目录为当前进程的目录。
 func NewSession() *Session {
+	return NewSessionWithStandby(nil)
+}
+
+// NewSessionWithStandby 只保存候选引擎。建会话或只跑 ① 层不应提前占用它。
+func NewSessionWithStandby(standby *pwsh.WarmSlot) *Session {
 	cwd, err := os.Getwd()
 	if err != nil {
 		cwd = "."
 	}
 
 	s := &Session{
-		stdout: &switchWriter{},
-		stderr: &switchWriter{},
-		parser: syntax.NewParser(),
+		standby: standby,
+		stdout:  &switchWriter{},
+		stderr:  &switchWriter{},
+		parser:  syntax.NewParser(),
 	}
 	// 初始快照:source 与构造 searchPath 用的是**同一个**值(os.Getenv("PATH"),
 	// 与传给 interp 的初始环境里那份 PATH 相同 —— kept 只滤掉了 EnvNested),
@@ -374,7 +381,7 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 		if calls, ok := ctx.Value(jsonCallKey{}).(*atomic.Int64); ok {
 			calls.Add(1)
 		}
-		conn, err := s.psEngine()
+		conn, err := s.psEngine(ctx)
 		if err != nil {
 			fmt.Fprintln(hc.Stderr, errs.Errorf(args[0], err.Error(),
 				"② 层靠 PowerShell 7 干活;先确认 pwsh 可用: winbash -c 'pwsh -NoProfile -c $PSVersionTable.PSVersion'"))
@@ -1085,8 +1092,13 @@ func msysWithNoGlob(cur string) string {
 //
 // 惰性是有意的:只跑 ① 层的会话(例如 `ls | grep x`)不该付那次 ~350ms 的启动成本。
 // 失败结果同样缓存 —— 否则 `svc list; svc status x` 会为同一个错误各等一次超时。
-func (s *Session) psEngine() (*pwsh.Conn, error) {
-	return s.getOrStartEngine(pwsh.Start)
+func (s *Session) psEngine(ctx context.Context) (*pwsh.Conn, error) {
+	return s.getOrStartEngine(func() (*pwsh.Conn, error) {
+		if c, err := s.standby.Take(ctx); c != nil || err != nil {
+			return c, err
+		}
+		return pwsh.Start()
+	})
 }
 
 func (s *Session) getOrStartEngine(start func() (*pwsh.Conn, error)) (*pwsh.Conn, error) {
@@ -1112,7 +1124,10 @@ func (s *Session) getOrStartEngine(start func() (*pwsh.Conn, error)) (*pwsh.Conn
 	}
 	conn, err := start()
 	if err != nil {
-		s.engineErr = err
+		// 等候预热的请求被取消，不代表引擎本身坏了；下一条请求还可以领取它。
+		if err != context.Canceled && err != context.DeadlineExceeded {
+			s.engineErr = err
+		}
 		return nil, err
 	}
 	s.engine = conn

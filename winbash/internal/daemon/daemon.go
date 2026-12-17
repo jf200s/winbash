@@ -26,6 +26,7 @@ import (
 
 	"winbash/internal/client"
 	"winbash/internal/ipc"
+	"winbash/internal/pwsh"
 	"winbash/internal/scriptbatch"
 	"winbash/internal/shell"
 )
@@ -144,6 +145,9 @@ type daemon struct {
 	// Serve 在 Accept 报错时要等它:main 一看到 Serve 返回就 return、进程随即退出,
 	// 若那时会话还没关完,后台清理会被进程退出打断,② 层的 pwsh 变成孤儿进程。
 	shutdownDone chan struct{}
+
+	// 只预热一份、只交给一个会话。nil 保持惰性启动。
+	standby *pwsh.WarmSlot
 }
 
 // Serve 在 endpoint(端口文件路径)上启动服务并阻塞,直到被 --stop 或空闲超时结束。
@@ -153,12 +157,17 @@ type daemon struct {
 // 退出时(两种情况都算)必须删除端口文件 —— 否则下次 client 会读到陈旧端口、
 // 连上一个不存在的地址。
 func Serve(endpoint string, idleTimeout, readTimeout time.Duration) error {
-	return ServeWithStartupHook(endpoint, idleTimeout, readTimeout, nil)
+	return ServeWithOptions(endpoint, idleTimeout, readTimeout, Options{})
 }
 
-// ServeWithStartupHook runs ready after endpoint setup and before accepting requests.
-// Only the automatically launched CLI daemon uses it to retire its startup stderr pipe.
-func ServeWithStartupHook(endpoint string, idleTimeout, readTimeout time.Duration, ready func() error) error {
+// Options 的零值与 Serve 相同。
+type Options struct {
+	Ready       func() error // 端口文件就绪后、接受请求前，自动拉起的 daemon 在这里换掉启动 stderr。
+	PrewarmPwsh bool
+}
+
+// ServeWithOptions 的预热不影响监听；端口、权限或启动钩子失败时不会创建 pwsh。
+func ServeWithOptions(endpoint string, idleTimeout, readTimeout time.Duration, opts Options) error {
 	if readTimeout <= 0 {
 		readTimeout = DefaultReadTimeout
 	}
@@ -222,8 +231,8 @@ func ServeWithStartupHook(endpoint string, idleTimeout, readTimeout time.Duratio
 		return fmt.Errorf("daemon: %w; 已删除含 token 的端口文件 %s,daemon 拒绝启动", err, endpoint)
 	}
 	defer removeIfOwned(endpoint, ln.Addr().String())
-	if ready != nil {
-		if err := ready(); err != nil {
+	if opts.Ready != nil {
+		if err := opts.Ready(); err != nil {
 			return err
 		}
 	}
@@ -264,6 +273,10 @@ func ServeWithStartupHook(endpoint string, idleTimeout, readTimeout time.Duratio
 	}()
 
 	release()
+	if opts.PrewarmPwsh {
+		d.standby = pwsh.NewWarmSlot()
+		defer d.standby.Close() // 包括 --idle、--stop 和 Accept 出错；已交给会话的由会话收。
+	}
 	go d.watchdog()
 
 	for {
@@ -687,7 +700,7 @@ func (d *daemon) pickSession(name string, deadline time.Time) (*sessionEntry, er
 	d.mu.Unlock()
 
 	// 锁外建。建完再抢锁:期间可能有人建了同名会话,也可能 daemon 开始关停。
-	sess := shell.NewSession()
+	sess := shell.NewSessionWithStandby(d.standby)
 	e := &sessionEntry{
 		name: name,
 		sess: sess,
@@ -910,7 +923,7 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 	// `--fresh` 的串行语义与引入会话池之前完全一致,默认行为零变化。
 	execSess := e.sess
 	if req.Fresh {
-		execSess = shell.NewSession()
+		execSess = shell.NewSessionWithStandby(d.standby)
 		defer func() { _ = execSess.Close() }()
 		if expired() {
 			return
@@ -1029,6 +1042,8 @@ func (d *daemon) statusText(conn net.Conn) string {
 	fmt.Fprintf(&b, "%s\n", pwsh)
 	fmt.Fprintf(&b, "sessions=%d running=%d\n", len(d.sessions), d.running)
 
+	d.writeEngineStatus(&b)
+
 	// 非默认会话的明细:名字 + pwsh 状态 + 空闲秒数。排序后输出,便于对比与测试。
 	names := make([]string, 0, len(d.sessions))
 	for name := range d.sessions {
@@ -1051,6 +1066,31 @@ func (d *daemon) statusText(conn net.Conn) string {
 			name, e.busy, s.Errexit, s.TrapExit, s.TrapErr)
 	}
 	return b.String()
+}
+
+// 已持 d.mu。只读上次完成的快照，不能为查状态等待握手或正在执行的命令。
+// warm 表示至少有一个可用引擎，并不意味着不同会话可以共享它。
+func (d *daemon) writeEngineStatus(b *strings.Builder) {
+	pid, failed := d.standby.Status()
+	state := "cold"
+	if pid != 0 {
+		state = "warm"
+	} else {
+		for _, e := range d.sessions {
+			if strings.HasPrefix(e.snapPwsh, "pwsh=pid=") {
+				state = "warm"
+				break
+			}
+			failed = failed || strings.HasPrefix(e.snapPwsh, "pwsh=unavailable(")
+		}
+		if state == "cold" && failed {
+			state = "failed"
+		}
+	}
+	fmt.Fprintf(b, "engine=%s\n", state)
+	if pid != 0 {
+		fmt.Fprintf(b, "prewarm_pid=%d\n", pid)
+	}
 }
 
 // entryStatusLocked 返回一条会话的 (cwd, pwsh 状态行)。调用方必须持 d.mu。
