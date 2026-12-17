@@ -2,33 +2,32 @@ package shell
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 )
 
-// ★ P1-1:② 层引擎坏掉之后必须能自愈。
-//
-// 修之前:pwsh.Conn 的 dead 标志只置位不清除,而 psEngine 是
-// 「if s.engine != nil { return s.engine }」的永久缓存 —— 于是脚本里一句
-// Write-Host 就会污染协议帧,报"响应帧长度不合理",此后该 daemon 的所有 ② 层
-// 命令(svc/reg/ps/sys/pwsh)永久失效,只能重启 daemon(实测)。
+// 一次直接主机写入仍可能破坏帧；这不能拖垮同一会话后续所有 ② 层命令。
+// Write-Host 已经由信息流接管，不能再用它模拟帧失步。
 func TestLayerTwoRecoversAfterEngineFailure(t *testing.T) {
 	s := NewSession()
 	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 
-	// 先把引擎用起来,确认 ② 层本来是好的
-	if _, exit, errs := s.Run(context.Background(), "sys os", false); exit != 0 {
-		t.Skipf("② 层在这台机器上不可用,跳过: %v", errs)
+	out, exit, errs := s.Run(ctx, `pwsh -c 'Write-Host ready'`, false)
+	if exit != 0 || strings.TrimSpace(out) != "ready" || len(errs) != 0 {
+		t.Fatalf("Write-Host: exit=%d out=%q errs=%v", exit, out, errs)
 	}
 
-	// 用它污染协议帧:Write-Host 往主机流写东西,读帧就会失步
-	s.Run(context.Background(), `pwsh -c "Write-Host POLLUTION"`, false)
-
-	// 再跑一条 ② 层命令 —— 应当重建引擎后成功,而不是永久报"会话已失效"
-	out, exit, errs := s.Run(context.Background(), "sys os", false)
-	if exit != 0 {
-		t.Fatalf("引擎失效后没有重建,② 层永久瘫痪了: %v", errs)
+	// 直接主机写入不经过信息流，不能当成普通输出或静默成功。
+	_, exit, errs = s.Run(ctx, `pwsh -c '$Host.UI.WriteLine("POLLUTION")'`, false)
+	if exit == 0 || !strings.Contains(strings.Join(errs, "\n"), "帧已失步") {
+		t.Fatalf("直接主机写入: exit=%d errs=%v", exit, errs)
 	}
-	if out == "" {
-		t.Fatal("重建后没有输出")
+
+	out, exit, errs = s.Run(ctx, `pwsh -c 'Write-Output recovered'`, false)
+	if exit != 0 || strings.TrimSpace(out) != "recovered" || len(errs) != 0 {
+		t.Fatalf("失步后重建失败: exit=%d out=%q errs=%v", exit, out, errs)
 	}
 }
