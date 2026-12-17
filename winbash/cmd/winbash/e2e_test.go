@@ -1149,104 +1149,27 @@ func TestStreamStdinOnCommandThatIgnoresItStaysQuiet(t *testing.T) {
 	}
 }
 
-// TestBackgroundJobDiesWithTheRequest 钉住**现状**:后台 job 随请求结束被取消。
-//
-// 这是记账,不是对"正确行为"的背书。现状(独立复核员实测证实):
-//
-//	a. 同一 daemon 上,`( sleep 2; echo BG > marker ) & echo FIRST-DONE` **立即返回
-//	   rc=0**,只打 FIRST-DONE —— `&` 没有被等待;
-//	b. 但后台 job 连同它的副作用(写 marker)一起**静默消失**:给足 2 倍时序余量之后
-//	   marker 仍不存在,后续调用的输出也干净 —— 输出与副作用都拿不到、rc 却是 0,
-//	   调用方(AI 常写 `nohup … &`)无从察觉失败;
-//	c. 对照组:脚本**存活期间**的后台 job 正常(`( sleep 0.3; echo LATE ) & echo NOW;
-//	   sleep 2` 同时打出 NOW 与 LATE)—— 证明取消发生在「请求结束」,不是后台 job
-//	   在 winbash 里根本不工作。
-//
-// 根因:internal/daemon/daemon.go 的 runJob 给每个请求建 per-request ctx,`Run` 一
-// 返回 `defer cancel()` 就取消它,mvdan 的后台 goroutine 连带被砍。与真 bash 的
-// **孤儿进程语义**不同(`bash -c '( sleep 2; cmd ) &'` 返回后后台进程照常存活),
-// 而 winbash 对外承诺会话跨调用常驻,两者放在一起就是静默数据丢失。
-//
-// **2026-10-31 决议**:行为维持现状(后台 job 仍随请求结束被取消),新增一条指路
-// `--detach` 的警告(shell 层在脚本含后台任务时向响应 errors 追加一行,整个脚本
-// 一次)—— 本测试随之把「警告出现且恰一次」加进 a/c 的断言;b 的脚本没有 `&`,
-// 顺带钉「没有后台任务就没有警告」。
-//
-// **这仍是钉现状防漂移**:哪天实现了「后台 job 存活」的语义,a/b 两条断言必须
-// 反转、c 保留,警告一并撤掉 —— 先改差异表,再改这里。
-//
-// 为什么必须端到端:取消长在「两条请求之间」—— runJob 返回的那个瞬间,包内测试
-// 看不见(与 TestFreshSessionIsIsolated 同一个理由)。
-func TestBackgroundJobDiesWithTheRequest(t *testing.T) {
+// TestBackgroundJobRejectedBeforeExecution 验证 CLI → daemon → shell 整条链路。
+// 把写文件放在 & 之前:若只在执行时拒绝后台 job,前面的写入就已经发生了。
+func TestBackgroundJobRejectedBeforeExecution(t *testing.T) {
 	exe := buildWinbash(t)
 	endpoint := benchEndpoint(t)
 	t.Cleanup(func() { stopAndWait(t, exe, endpoint) })
 
-	if out, code := runWinbash(t, exe, endpoint, "-c", "echo warm"); code != 0 {
-		t.Fatalf("预热失败 exit=%d out=%q", code, out)
-	}
-
 	marker := filepath.Join(t.TempDir(), "bg.marker")
-
-	// a. 后台 job 随请求立即返回:rc=0、stdout 只有 FIRST-DONE、不等后台 job;
-	//    同时警告恰好一行(指向 --detach)。runWinbash 把 stdout/stderr 合并收,
-	//    所以断言用 Contains/Count 而不是整串相等。
-	//    计时判据给足两端余量:后台 sleep 2s,正常请求开销 ~15ms,即使慢机器放大
-	//    10 倍也远够不着 1.5s;而"等了后台 job"的实现会 ≥2s,两头都不会误判。
-	bgScript := "( sleep 2; echo BG > " + shellPathArg(marker) + "; echo LATE ) & echo FIRST-DONE"
-	start := time.Now()
-	out, code := runWinbash(t, exe, endpoint, "-c", bgScript)
-	elapsed := time.Since(start)
-	if code != 0 {
-		t.Fatalf("后台 job 的请求应当立即返回 rc=0: exit=%d out=%q", code, out)
+	script := "echo BEFORE > " + shellPathArg(marker) + "; (echo BG) & echo AFTER"
+	out, code := runWinbash(t, exe, endpoint, "-c", script)
+	if code != 2 || strings.Count(out, "winbash --detach -c 'sleep 10'") != 1 || strings.Contains(out, "AFTER") {
+		t.Fatalf("后台语句应报用法错误并给出一次脱离示例: exit=%d out=%q", code, out)
 	}
-	if !strings.Contains(out, "FIRST-DONE") {
-		t.Fatalf("输出 = %q,期望含 FIRST-DONE", out)
-	}
-	if got := strings.Count(out, "警告: `cmd &`"); got != 1 {
-		t.Errorf("脚本含后台任务时应恰一条指路警告,got %d 次: %q", got, out)
-	}
-	if !strings.Contains(out, "winbash --detach") {
-		t.Errorf("警告应指路 winbash --detach,实际: %q", out)
-	}
-	if elapsed >= 1500*time.Millisecond {
-		t.Errorf("第一条请求花了 %s —— 它等了后台 job,与「& 立即返回」的现状不符",
-			elapsed.Round(time.Millisecond))
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("拒绝整个脚本时不应写入 %s: stat err=%v", marker, err)
 	}
 
-	// b. 给足 2 倍余量(后台 job 需要 2s,这里等 4s)之后,断言副作用消失了。
-	//    在 winbash 里查是顺带钉「后续调用的输出干净」;宿主侧 stat 是独立见证,
-	//    不依赖 winbash 自己的 [ -e ]。本条脚本没有 `&` —— 输出必须保持干净,
-	//    顺带钉住「没有后台任务就没有警告」。
-	out2, code2 := runWinbash(t, exe, endpoint, "-c",
-		"sleep 4; if [ -e "+shellPathArg(marker)+" ]; then echo MARKER-EXISTS; else echo MARKER-ABSENT; fi")
-	if code2 != 0 {
-		t.Fatalf("第二条请求失败 exit=%d out=%q", code2, out2)
-	}
-	if got := strings.TrimSpace(out2); got != "MARKER-ABSENT" {
-		if strings.Contains(got, "MARKER-EXISTS") {
-			t.Fatalf("后台 job 的副作用(写出 %s)在请求结束之后出现了 —— 后台 job 活过了请求。"+
-				"若这是你改的语义,请先反转本测试 a/b 的判据并更新差异表,再合代码", marker)
-		}
-		t.Fatalf("第二条请求的输出 = %q,期望恰为 MARKER-ABSENT(它没有后台任务,不该有警告)", got)
-	}
-	if _, err := os.Stat(marker); err == nil {
-		t.Errorf("宿主侧也看得到 %s —— 后台 job 的副作用活过了请求", marker)
-	}
-
-	// c. 对照组:脚本存活期间,后台 job 的输出与副作用都正常。
-	//    LATE 最迟 ~0.3s 出现,脚本再等 2s —— 6 倍余量,慢机器也不会假红。
-	//    警告在这里也要出现(它同样含 `&`):警告是「指路」,不是「拒绝」——
-	//    对照组这条合法用法必须照常工作、退出码不变。
-	out3, code3 := runWinbash(t, exe, endpoint, "-c", "( sleep 0.3; echo LATE ) & echo NOW; sleep 2")
-	if code3 != 0 {
-		t.Fatalf("对照组失败 exit=%d out=%q", code3, out3)
-	}
-	if !strings.Contains(out3, "NOW") || !strings.Contains(out3, "LATE") {
-		t.Errorf("对照组应当同时打出 NOW 与 LATE(脚本存活期间后台 job 正常),实际: %q", out3)
-	}
-	if got := strings.Count(out3, "警告: `cmd &`"); got != 1 {
-		t.Errorf("对照组也该恰一条指路警告(行为不变、只指路),got %d 次: %q", got, out3)
+	// 同一 daemon 的后续调用仍可正常执行,&& 和字面 & 均不是后台语句。
+	out, code = runWinbash(t, exe, endpoint, "-c", "true && echo 'a&b'")
+	if code != 0 || strings.TrimSpace(out) != "a&b" {
+		t.Fatalf("后续请求 exit=%d out=%q", code, out)
 	}
 }
 
@@ -1254,7 +1177,7 @@ func TestBackgroundJobDiesWithTheRequest(t *testing.T) {
 // 拉起一个**脱离**的子进程跑完脚本 —— 父进程立即返回(不等脚本)、输出含 pid 与
 // 日志完整路径,随后(脚本 sleep 0.3 之后)marker 文件出现、日志里有脚本的 stdout。
 //
-// 对照 TestBackgroundJobDiesWithTheRequest:那边 `cmd &` 的副作用随请求消失,这边
+// 对照 TestBackgroundJobRejectedBeforeExecution:那边 `cmd &` 在执行前被拒绝,这边
 // 同样「后台化」的意图用 --detach 表达,副作用活过请求 —— 这就是两者唯一的分工。
 //
 // 清理纪律:marker 在 t.TempDir() 里自动回收;日志文件落在 %TEMP%(--detach 的

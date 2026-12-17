@@ -712,17 +712,12 @@ func trapRemedy(sig string) string {
 //     `#前缀` 当成字面去找,找不到就**原样输出未改动的值**、退出码为 0:
 //     语料扫描里 `v=prefix-x; echo ${v/#prefix/root}` 得到 `prefix-x`,而真 bash
 //     给 `root-x`。与 `<(cmd)` 同一类:不报错的失败比报错恶劣得多。
-//  3. **收集性信息**(不报错、不剪枝):脚本里是否有后台任务(`cmd &`)。它是
-//     2026-10-31 会话语义决议的输入:后台 job 随请求结束被取消(差异表已记账),
-//     RunArgs 据此在响应 errors 里追加一行**指路 `--detach`** 的警告 —— 只报存在
-//     与否,整个脚本至多一行,不是错误、不改退出码。
+//  3. 后台任务 `cmd &` —— 请求一结束,未完成的 job 就会被取消。只警告却返回
+//     成功会让调用方以为任务仍在运行;必须在任何命令产生副作用之前拒绝整个脚本。
 //
-// 为什么安全(与原先两遍遍历逐点等价):进程替换报 DFS 首个,锚定展开也报 DFS 首个、
-// 且原先第二遍会下钻进 ProcSubst 的子树,这里照旧不剪枝;裁决顺序沿用原先 RunArgs
-// 的检查顺序 —— 有进程替换先报进程替换,否则报锚定展开。
-// 返回的 hasBackground 只在 err == nil 时可信:两个错误都命中后遍历会提前收摊,
-// 但那时脚本已被整体拒绝,警告无从谈起。
-func rejectUnsupportedSyntax(prog *syntax.File) (hasBackground bool, err error) {
+// 保留原有报错优先级:进程替换 > 锚定展开 > 后台任务,不取决于书写顺序。
+func rejectUnsupportedSyntax(prog *syntax.File) error {
+	var hasBackground bool
 	var psErr, peErr error
 	syntax.Walk(prog, func(node syntax.Node) bool {
 		if psErr != nil && peErr != nil {
@@ -770,9 +765,17 @@ func rejectUnsupportedSyntax(prog *syntax.File) (hasBackground bool, err error) 
 		return true
 	})
 	if psErr != nil {
-		return hasBackground, psErr
+		return psErr
 	}
-	return hasBackground, peErr
+	if peErr != nil {
+		return peErr
+	}
+	if hasBackground {
+		return errors.New(errs.Errorf("shell",
+			"不支持 `cmd &`:请求结束时未完成的后台任务会被取消",
+			"去掉 & 前台执行;要独立运行,例如 winbash --detach -c 'sleep 10'"))
+	}
+	return nil
 }
 
 // wordHead 取一个词开头的字面首字符(只处理以字面开头的常见写法)。
@@ -1317,11 +1320,7 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 	if perr != nil {
 		return "", 2, []string{perr.Error()}
 	}
-	// 解析之后、运行之前:拦住 Windows 上会静默降级的语法(进程替换、未实现的参数展开)。
-	// 一遍遍历同时做两个检查并收集「有没有后台任务」—— 报错优先级与原先两遍遍历一致:
-	// 先进程替换、后锚定展开;后台任务只是收集性信息,与这两个报错无关。
-	hasBg, rerr := rejectUnsupportedSyntax(prog)
-	if rerr != nil {
+	if rerr := rejectUnsupportedSyntax(prog); rerr != nil {
 		return "", 2, []string{rerr.Error()}
 	}
 
@@ -1366,19 +1365,10 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 			errs = append(errs, runErr.Error())
 		}
 	}
-	// 后台任务警告(2026-10-31 会话语义决议):`&` 的行为不变 —— 后台 job 仍随本次
-	// 请求结束被取消(差异表已记账、e2e 已钉),但脚本里**有**后台任务时追加一行指路
-	// `--detach` 的警告,把「静默数据丢失」变成「看得见的取舍」。走 errs(即响应的
-	// Errors 通道,与 daemon 的 note、stdin 源端读错误同一先例)而不改退出码 ——
-	// 对照组「脚本存活期间的后台 job 正常」是真实合法用法,不能因为警告而失败。
-	// 整个脚本只警告一次:hasBg 是布尔,`a & b & c` 也只追加一行。
-	if hasBg {
-		errs = append(errs, backgroundJobWarning)
-	}
 	// PATH 写法警告(2026-10-31):会话 PATH 是 Windows 形式(`;` 分隔、盘符形式),
 	// 拿 MSYS 习惯写的 `export PATH=/x:$PATH` 会静默失效(条目永不命中,③ 层定位
 	// 127,不崩不报错)。快照里记着当前 PATH 的首个可疑条目,有就追加一行指路 ——
-	// 与上面的后台警告同一通道、同一成本,不改退出码。会话初始快照刻意不算可疑
+	// 只走 errors 通道,不改退出码。会话初始快照刻意不算可疑
 	// (进程 PATH 本来就是 Windows 形式),警告只针对**会话里改出来**的坏值;改回
 	// 干净值后新快照不带标记,警告自然消失。
 	if sus := s.path.Load().suspicious; sus != "" {
@@ -1387,13 +1377,8 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 	return s.outBuf.String(), exit, errs
 }
 
-// backgroundJobWarning 是脚本含后台任务时的固定一行。措辞即决议原文:行为不变 +
-// 指路常驻方案(`--detach`)。它进响应的 Errors 通道(非致命提示),不是错误。
-const backgroundJobWarning = "警告: `cmd &` 的后台任务会随本次请求结束被取消(输出与副作用一起消失);" +
-	"要脱离会话常驻,用 winbash --detach -c '…'"
-
 // pathSyntaxWarning 是会话 PATH 疑似 MSYS 写法时的固定一行,点名首个可疑条目。
-// 同样走响应的 Errors 通道,不是错误、不改退出码。
+// 走响应的 Errors 通道,不是错误、不改退出码。
 func pathSyntaxWarning(entry string) string {
 	return "警告: PATH 里疑似混入了 MSYS/POSIX 写法的条目(「" + entry + "」,用 : 分隔或以 / 开头);" +
 		"Windows 的 PATH 用 ; 分隔、盘符形式(如 C:\\tools),否则 ③ 层定位不到它"

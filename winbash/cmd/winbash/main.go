@@ -315,7 +315,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// --detach:把脚本交给一个**脱离的** winbash 子进程,本进程立即返回(2026-10-31
-	// 会话语义决议)。`cmd &` 的后台任务仍随请求结束被取消(shell 层另有指路警告),
+	// 会话语义决议)。shell 层在执行前拒绝 `cmd &`,
 	// 真正要常驻的脚本用它:调用方拿到 pid 与日志路径,脚本活过本次调用。
 	// 空脚本已被上面拦住,不会出现「父进程报成功、子进程在日志里报用法错误」的错位。
 	if detach {
@@ -374,7 +374,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 // detachRun 把脚本交给一个**脱离的** winbash 子进程执行,父进程立即返回(2026-10-31
-// 会话语义决议:`cmd &` 的后台任务仍随请求结束被取消,真正要常驻的脚本用它 ——
+// 会话语义决议:shell 层拒绝 `cmd &`,真正要常驻的脚本用它 ——
 // 调用方拿到 pid 与日志路径,脚本活过本次调用)。
 //
 // 脱离的三件套(Windows):DETACHED_PROCESS(不挂调用方控制台,调用方结束/控制台
