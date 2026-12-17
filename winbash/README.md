@@ -49,6 +49,8 @@ go build -o winbash.exe ./cmd/winbash
 
 ## 命令行
 
+**一批查询要解析成一份 JSON**，用 `--json-batch -c 'sys os; sys mem'`。旧 `--json` 仍按命令输出数组。见下方「批量查询」的范围与失败语义。
+
 | 参数 | 说明 |
 |---|---|
 | `-c` / `--script` | 要执行的脚本(也可以直接写位置参数:`winbash ls -l`)。**-c 后面的位置参数**按真 bash 语义绑成 $0/$1…(`winbash -c 'echo $0 $1' foo bar` 输出 `foo bar`,与 `bash -c` 及脚本文件路径的绑法一致;修之前它们被静默扔掉)。参数按参数传,引号与空格原样保留。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,不会顺带执行脚本 |
@@ -338,6 +340,18 @@ BRE 这一条是修过的:**早先默认按整串字面匹配**,于是这几个�
   `An object at the specified path C:\Users\TESTUS~1 does not exist.`,而同一路径
   `Test-Path` 为真。所以切目录前先 `(Get-Item -LiteralPath ...).FullName` 拿长名;
   `Resolve-Path` / `Convert-Path` 对短名原样返回,只有 `Get-Item` 给长名(都实测过)。
+
+#### 批量查询：`--json-batch`
+
+```powershell
+.\winbash.exe --json --json-batch -c 'sys os; sys mem'
+```
+
+- `--json-batch` 自带 JSON 输出，`--json` 可省略。仅用 `--json` 时仍逐命令渲染：单条 ② 层查询返回数组；执行多条时 stdout 可能拼接多份 JSON，stderr 会提示一次，不要把它当作一份文档。
+- 用 `-c` / `--script` 给一组以分号或换行隔开的**只读查询**：`sys`、`ps`、`svc list/status`、`reg get/keys`。参数限字面量，含空格、反斜杠或通配符的值请用单引号。直接调用内建查询，不解析会话里的函数，不切换目录，不读取 stdin。与 `--detach`、管理操作、位置参数和 `--json=false` 互斥。
+- 整批先检查语法和命令范围。混入写操作、`pwsh`、变量展开、管道、重定向、`&&`、后台任务等时，**没有一条会执行**，退出 2，stdout 为空，原因见 stderr。支持的查询自身的参数错误则计入对应的结果。
+- 正常往返只输出一个对象，例如两条查询均无记录时：`{"ok":true,"exit":0,"results":[{"exit":0,"rows":[]},{"exit":0,"rows":[]}],"errors":[]}`。`results` 与执行顺序一致，成功的 `rows` 是数组，失败为 `null`。单条失败后继续；整体 `exit` 取首个非零码，也是 CLI 退出码，`ok` 表示整体成功。`errors` 是带查询序号的诊断数组，也写入 stderr。
+- 协议：一次 `op=json-batch` 请求的 `script` 是查询列表，`out` 是上述单个文档的字节串。沿用会话队列和整次请求的超时；取消后不再启动余下的查询。超时、连接或输出写入失败时不能保证拿到完整文档，调用方也要检查进程退出码和 stderr。若旧 daemon 不认识此操作，请运行 `winbash --stop` 后重试。
 
 ### ③ 层:真实工具
 

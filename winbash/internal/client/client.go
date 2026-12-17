@@ -97,6 +97,11 @@ func Session(name string) Option { return func(r *ipc.Request) { r.Session = nam
 // 必须原样活到 $1,拼接做不到。
 func Args(args ...string) Option { return func(r *ipc.Request) { r.Args = args } }
 
+// JSONBatch 让一批结构化查询共用一次请求和一个超时预算。它不消费标准输入，也不切目录。
+func JSONBatch() Option {
+	return func(r *ipc.Request) { r.Op, r.JSON, r.Cwd = ipc.OpJSONBatch, true, "" }
+}
+
 // RunTimeout 同 Run,但给整个往返设一个上限(timeout<=0 表示不设限)。
 //
 // 这个上限会同时传给 daemon(见 ipc.Request.TimeoutMS):client 放弃不代表
@@ -120,13 +125,16 @@ func RunTimeout(endpoint, script, cwd string, jsonOut bool, timeout, idle time.D
 	for _, o := range opts {
 		o(&req)
 	}
+	if req.Op == ipc.OpJSONBatch && len(req.Args) > 0 {
+		return ipc.Response{Exit: 2, Errors: []string{"client: --json-batch 不接受位置参数"}}, nil
+	}
 	if inSession() {
 		// 嵌套时 runLocal 本来就每次新建 Session,天然是 fresh 的,Fresh/Session
 		// 在这里无事可做;但位置参数必须带上 —— 修之前嵌套里的 `winbash -c 'echo $0' foo`
 		// 把 foo 静默丢掉,与主路径是同一个 bug。
-		return runLocal(script, req.Args, jsonOut, timeout)
+		return runLocal(req, timeout)
 	}
-	if stdinIsStream() {
+	if req.Op != ipc.OpJSONBatch && stdinIsStream() {
 		req.StdinMode = ipc.StdinStream
 		req.StdinLen = ipc.StdinUntilEOF // 管道输入没有确定长度,读到半侧关闭为止
 	}
@@ -1139,7 +1147,7 @@ func inSession() bool {
 //
 // 关于 cwd:唯一调用方是 cmd/winbash,它传的就是本进程的 cwd,而 NewSession 本来
 // 就以进程 cwd 起始,所以这里不需要再切一次。
-func runLocal(script string, args []string, jsonOut bool, timeout time.Duration) (ipc.Response, error) {
+func runLocal(req ipc.Request, timeout time.Duration) (ipc.Response, error) {
 	sess := shell.NewSession()
 	defer sess.Close()
 
@@ -1154,7 +1162,7 @@ func runLocal(script string, args []string, jsonOut bool, timeout time.Duration)
 	// 路径也要求上游先给 EOF(上游不给就挂住),与主路径同样的毛病分叉两处。
 	// 这支 goroutine 不 join —— 嵌套是一次性会话,Run 返回后 closeStdin 关掉读端,
 	// 写端下次 Write 就失败(Windows 上是 Errno 232),它自己退出;进程也要退了。
-	if stdinIsStream() {
+	if req.Op != ipc.OpJSONBatch && stdinIsStream() {
 		if pw, perr := sess.StdinPipe(); perr == nil {
 			go func() {
 				_, _ = io.Copy(pw, os.Stdin)
@@ -1174,7 +1182,14 @@ func runLocal(script string, args []string, jsonOut bool, timeout time.Duration)
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	out, exit, errs := sess.RunArgs(ctx, script, args, jsonOut)
+	var out string
+	var exit int
+	var errs []string
+	if req.Op == ipc.OpJSONBatch {
+		out, exit, errs = sess.RunJSONBatch(ctx, req.Script)
+	} else {
+		out, exit, errs = sess.RunArgs(ctx, req.Script, req.Args, req.JSON)
+	}
 	if cerr := ctx.Err(); cerr != nil {
 		// os.ErrDeadlineExceeded 带 Timeout() 方法,与 daemon 路径的超时是同一类,
 		// 上游能一眼认出"这是超时,不是脚本本身失败"。
