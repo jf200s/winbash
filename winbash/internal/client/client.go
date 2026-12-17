@@ -228,6 +228,14 @@ func Status(endpoint string) (string, error) {
 	return string(resp.Out), nil
 }
 
+// requestTimeoutMS 保留 0 表示不限时的约定。正数不足 1ms 不能截成不限时。
+func requestTimeoutMS(timeout time.Duration) int {
+	if timeout <= 0 {
+		return 0
+	}
+	return max(1, int(timeout/time.Millisecond))
+}
+
 // oneShot 发一个请求收一个响应。
 //
 // mustExist=true:daemon 不在就报错(给 --stop/--status 用);
@@ -241,7 +249,7 @@ func oneShot(endpoint string, req ipc.Request, mustExist bool, timeout, idle tim
 	// 那时 token 会变。等 dial 返回「实际连上的是谁」之后再设(见下面)。
 	if timeout > 0 {
 		// daemon 侧也要知道上限:client 放弃不代表它该继续跑(见 ipc.Request.TimeoutMS)。
-		req.TimeoutMS = int(timeout / time.Millisecond)
+		req.TimeoutMS = requestTimeoutMS(timeout)
 	}
 
 	conn, used, err := dial(endpoint, info, mustExist, idle)

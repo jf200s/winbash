@@ -315,7 +315,7 @@ func TestPickSessionRejectsAtLimitButDefaultDoesNotCount(t *testing.T) {
 	d := newTestDaemon()
 
 	// 默认会话先建,并在之后反复取用 —— 它不该影响下面具名会话的计数。
-	def, err := d.pickSession("")
+	def, err := d.pickSession("", time.Time{})
 	if err != nil {
 		t.Fatalf("默认会话不该建不起来: %v", err)
 	}
@@ -326,7 +326,7 @@ func TestPickSessionRejectsAtLimitButDefaultDoesNotCount(t *testing.T) {
 	// 建满 maxSessions 个具名会话。
 	for i := 0; i < maxSessions; i++ {
 		name := "s" + strconv.Itoa(i)
-		e, err := d.pickSession(name)
+		e, err := d.pickSession(name, time.Time{})
 		if err != nil {
 			t.Fatalf("第 %d 个具名会话(%s)不该失败: %v", i+1, name, err)
 		}
@@ -336,7 +336,7 @@ func TestPickSessionRejectsAtLimitButDefaultDoesNotCount(t *testing.T) {
 	}
 
 	// 第 maxSessions+1 个必须被拒绝。
-	_, err = d.pickSession("one-too-many")
+	_, err = d.pickSession("one-too-many", time.Time{})
 	if err == nil {
 		t.Fatalf("已到上限 %d 却还接受新具名会话", maxSessions)
 	}
@@ -354,11 +354,11 @@ func TestPickSessionRejectsAtLimitButDefaultDoesNotCount(t *testing.T) {
 	}
 
 	// 默认会话在这个状态下**仍然可用** —— 它是零成本兜底,不该被具名会话挤掉。
-	if _, err := d.pickSession(""); err != nil {
+	if _, err := d.pickSession("", time.Time{}); err != nil {
 		t.Fatalf("上限已满时默认会话仍必须可用: %v", err)
 	}
 	// 已存在的具名会话也仍然可用(上限挡的是"新建",不是"取用")。
-	if _, err := d.pickSession("s0"); err != nil {
+	if _, err := d.pickSession("s0", time.Time{}); err != nil {
 		t.Fatalf("已存在的具名会话不该因上限被拒: %v", err)
 	}
 
@@ -389,13 +389,13 @@ func TestPickSessionRejectsWhenStopping(t *testing.T) {
 	d := newTestDaemon()
 	d.stopping = true
 
-	if _, err := d.pickSession("any"); err == nil {
+	if _, err := d.pickSession("any", time.Time{}); err == nil {
 		t.Fatal("stopping 时 pickSession 必须报错")
 	} else if !strings.Contains(err.Error(), "正在退出") {
 		t.Fatalf("错误信息没说清原因: %v", err)
 	}
 	// 默认会话也一样 —— 关停中不该有任何新会话被建出来。
-	if _, err := d.pickSession(""); err == nil {
+	if _, err := d.pickSession("", time.Time{}); err == nil {
 		t.Fatal("stopping 时默认会话也不该被建出来")
 	}
 	// 一条都不该进表。
