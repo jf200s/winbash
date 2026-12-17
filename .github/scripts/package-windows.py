@@ -1,0 +1,59 @@
+"""从 winbash/ 打包通过 smoke 的 exe；不触发构建、不创建 Release。"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+from zipfile import ZIP_DEFLATED, ZipFile
+
+
+def go(*args):
+    return subprocess.check_output(["go", *args], encoding="utf-8").strip()
+
+
+def package():
+    info = json.loads(go("version", "-m", "-json", "winbash.exe"))
+    settings = {entry["Key"]: entry["Value"] for entry in info["Settings"]}
+    revision = os.environ["GITHUB_SHA"]
+    if (info["Path"] != "winbash/cmd/winbash"
+            or settings.get("GOOS") != "windows"
+            or settings.get("GOARCH") != "amd64"
+            or settings.get("vcs.revision") != revision
+            or settings.get("vcs.modified") != "false"):
+        raise SystemExit("winbash.exe 的目标平台、提交或干净工作树检查失败")
+
+    # 依赖从实际链接的模块取，go list 会返回本地补丁版 mvdan/sh 的目录。
+    files = {
+        "winbash.exe": Path("winbash.exe"),
+        "README.md": Path("README.md"),
+        "已知差异与限制.md": Path("已知差异与限制.md"),
+        "LICENSE": Path("../LICENSE"),
+        "licenses/go/LICENSE": Path(go("env", "GOROOT")) / "LICENSE",
+    }
+    for dep in info.get("Deps", []):
+        name = dep["Path"]
+        directory = go("list", "-m", "-f", "{{.Dir}}", name)
+        if not directory:
+            raise SystemExit(f"找不到依赖目录: {name}")
+        files[f"licenses/{name}/LICENSE"] = Path(directory) / "LICENSE"
+
+    out = Path(os.environ["RUNNER_TEMP"]) / "winbash-package"
+    out.mkdir()  # 不复用旧目录，避免上传另一次构建的残留。
+    archive = out / f"winbash-windows-amd64-{revision[:12]}.zip"
+    with ZipFile(archive, "x", ZIP_DEFLATED) as package_zip:
+        for name, source in files.items():
+            package_zip.write(source, name)
+        package_zip.writestr("VERSION.txt", f"{revision}\n{info['GoVersion']}\nwindows/amd64\n")
+
+    with ZipFile(archive) as package_zip:
+        if package_zip.testzip() or package_zip.read("winbash.exe") != files["winbash.exe"].read_bytes():
+            raise SystemExit("压缩包校验失败")
+    checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+    line = f"{checksum}  {archive.name}\n"
+    archive.with_suffix(".zip.sha256").write_bytes(line.encode("ascii"))
+    print(line, end="")
+
+
+if __name__ == "__main__":
+    package()
