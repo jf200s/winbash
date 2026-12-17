@@ -51,3 +51,17 @@ func GitWhereCP936(t *testing.T) (systemDir, usrBin string) {
 	t.Setenv("LOCALAPPDATA", "")
 	return systemDir, usrBin
 }
+
+// SameFixturePath 比较夹具中的绝对路径。TEMP 可能用 8.3 短名，where.exe
+// 则返回长名；只有实际指向同一目录或文件才算命中。
+func SameFixturePath(got, want string) bool {
+	if !filepath.IsAbs(got) || !filepath.IsAbs(want) {
+		return false
+	}
+	a, err := os.Stat(got)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(want)
+	return err == nil && os.SameFile(a, b)
+}

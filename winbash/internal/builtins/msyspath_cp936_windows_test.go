@@ -2,7 +2,6 @@ package builtins
 
 import (
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"winbash/internal/testenv"
@@ -27,7 +26,7 @@ func TestMSYSMountsFindChineseGitViaWhereOnCP936(t *testing.T) {
 		{"/bin/bash.exe", filepath.Join(usrBin, "bash.exe")},
 		{"/cmd/git.exe", filepath.Join(root, "cmd", "git.exe")},
 	} {
-		if got, ok := msysMountFor(tc.path); !ok || !strings.EqualFold(filepath.Clean(got), tc.want) {
+		if got, ok := msysMountFor(tc.path); !ok || !testenv.SameFixturePath(got, tc.want) {
 			t.Fatalf("%s → %q, ok=%v; 应为 %q", tc.path, got, ok, tc.want)
 		}
 	}

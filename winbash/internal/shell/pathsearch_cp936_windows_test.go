@@ -2,7 +2,6 @@ package shell
 
 import (
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"winbash/internal/testenv"
@@ -23,7 +22,7 @@ func TestBuildSearchPathFindsChineseGitViaWhereOnCP936(t *testing.T) {
 	gitBashUsrBinProbe = &gitBashProbe{dynamic: gitBashUsrBinDynamicCandidates}
 
 	parts := filepath.SplitList(BuildSearchPath(systemDir))
-	if len(parts) == 0 || !strings.EqualFold(filepath.Clean(parts[0]), want) {
+	if len(parts) == 0 || !testenv.SameFixturePath(parts[0], want) {
 		t.Fatalf("搜索路径 = %q，首项应为 %q", parts, want)
 	}
 }
