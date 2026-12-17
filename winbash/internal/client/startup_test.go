@@ -8,17 +8,15 @@ package client
 // 这些路径在生产里的失败形态是「连不上之后再连还是连不上」「8 个 client 起出
 // 8 个 daemon」—— 没有崩溃、没有日志,只有原地打转和资源泄漏,回归了极难发现。
 //
-// 构造手法沿用 oneshot_test.go 的假 daemon 与端口文件。能不真 spawn 就不 spawn
-// (测试进程的 os.Executable() 是 winbash.test,不认识 --serve);真跑 spawnDaemon 的
-// 有三条 —— TestEnsureDaemonExceptSpawnsAndWaitsForFreshAddr,以及下面
-// TestStartupWaitPollsWithExponentialBackoff 与
-// TestEnsureDaemonExceptResetsBackoffBetweenItsTwoWaits 里走到 spawn 那一圈的用例;
-// 那些子进程都会在 flag 解析处立即退出,无副作用。
+// 构造手法沿用 oneshot_test.go 的假 daemon 与端口文件。走到启动路径的用例注入
+// 假启动器；真正的 --serve 自动启动和失败诊断由 CLI 端到端测试覆盖。
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -289,7 +287,7 @@ func TestStartupWaitPollsWithExponentialBackoff(t *testing.T) {
 		}
 		t.Cleanup(func() { pollSleep = orig })
 
-		info, err := ensureDaemonExcept(ep, dead, 0)
+		info, err := ensureDaemonExceptWithStarter(ep, dead, 0, fakeRunningDaemon)
 		if err != nil {
 			t.Fatalf("新地址出现后应当返回它: %v", err)
 		}
@@ -342,7 +340,7 @@ func TestEnsureDaemonExceptResetsBackoffBetweenItsTwoWaits(t *testing.T) {
 	}
 	t.Cleanup(func() { pollSleep = orig })
 
-	info, err := ensureDaemonExcept(ep, dead, 0)
+	info, err := ensureDaemonExceptWithStarter(ep, dead, 0, fakeRunningDaemon)
 	if err != nil {
 		t.Fatalf("新地址出现后应当返回它: %v", err)
 	}
@@ -379,10 +377,8 @@ func TestPollSleepDefaultActuallySleeps(t *testing.T) {
 // 抢到锁、重读仍不信(还是死地址)→ 真的去 spawn,然后等的是「端口文件里出现
 // 非 deadAddr 的地址」,等到了就放锁返回。
 //
-// 若这里的判据退化成「文件存在就信」,它会立刻把死地址交回来;若退化成「永远
-// 不等」,它会在 20s 后报错 —— 两种回归都逃不出这三条断言。spawnDaemon 在测试里
-// 会真的执行:测试二进制不认识 --serve,flag 解析失败立即退出,无副作用;我们
-// 扮演新 daemon 的第一步动作(覆盖写端口文件)。
+// 若这里的判据退化成「文件存在就信」,它会立刻把死地址交回来；若不等待,
+// 它也拿不到假 daemon 发布的新地址。
 func TestEnsureDaemonExceptSpawnsAndWaitsForFreshAddr(t *testing.T) {
 	dir := t.TempDir()
 	ep := filepath.Join(dir, "wb.port")
@@ -397,7 +393,7 @@ func TestEnsureDaemonExceptSpawnsAndWaitsForFreshAddr(t *testing.T) {
 		}
 	}()
 
-	info, err := ensureDaemonExcept(ep, dead, 0)
+	info, err := ensureDaemonExceptWithStarter(ep, dead, 0, fakeRunningDaemon)
 	if err != nil {
 		t.Fatalf("新地址出现后应当返回它: %v", err)
 	}
@@ -407,5 +403,33 @@ func TestEnsureDaemonExceptSpawnsAndWaitsForFreshAddr(t *testing.T) {
 	// 这条路径的锁是我们自己抢的:返回前必须已经放掉。
 	if _, serr := os.Stat(startLockPath(ep)); !os.IsNotExist(serr) {
 		t.Fatalf("自己抢的锁应当在返回前放掉, stat err = %v", serr)
+	}
+}
+
+func fakeRunningDaemon(string, time.Duration) (*daemonStartup, error) {
+	return &daemonStartup{checkExit: func() (bool, error) { return false, nil }}, nil
+}
+
+func TestDaemonStartupEarlyExitReturnsBoundedStderr(t *testing.T) {
+	ep := filepath.Join(t.TempDir(), "wb.port")
+	started := &daemonStartup{}
+	_, _ = started.Write([]byte("discard first"))
+	chunk := strings.Repeat("x", startupStderrMax)
+	_, _ = started.Write([]byte(chunk[:len(chunk)/2]))
+	_, _ = started.Write([]byte(chunk[len(chunk)/2:]))
+	_, _ = started.Write([]byte("\nUSERNAME 为空\x1b"))
+	sentinel := errors.New("exit status 1")
+	started.checkExit = func() (bool, error) { return true, sentinel }
+
+	_, err := ensureDaemonExceptWithStarter(ep, "", 0, func(string, time.Duration) (*daemonStartup, error) {
+		return started, nil
+	})
+	if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "USERNAME 为空") ||
+		!strings.Contains(err.Error(), "stderr 尾部") || strings.Contains(err.Error(), "discard first") ||
+		strings.Contains(err.Error(), "\x1b") || len(started.stderr) > startupStderrMax {
+		t.Fatalf("未返回受限且已转义的启动诊断: %v (stderr bytes = %d)", err, len(started.stderr))
+	}
+	if _, err := os.Stat(startLockPath(ep)); !os.IsNotExist(err) {
+		t.Fatalf("失败后未释放启动锁: %v", err)
 	}
 }

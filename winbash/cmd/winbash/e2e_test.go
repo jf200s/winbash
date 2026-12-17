@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -1399,6 +1400,81 @@ func TestDetachWaitPropagatesSyntaxErrorExitCode(t *testing.T) {
 		t.Fatalf("--detach --wait 的退出码应与子进程一致: detach=%d direct=%d out=%q", code, directCode, out)
 	}
 	_ = detachLogPath(t, out)
+}
+
+// TestDetachJSONReportsOneObject 直接解析父进程的完整 stdout,不截行、不合并 stderr。
+func TestDetachJSONReportsOneObject(t *testing.T) {
+	exe := buildWinbash(t)
+	endpoint := benchEndpoint(t)
+	logDir := t.TempDir()
+	t.Setenv("TMP", logDir)
+	t.Setenv("TEMP", logDir)
+	t.Cleanup(func() { stopAndWait(t, exe, endpoint) })
+	if out, code := runWinbash(t, exe, endpoint, "-c", "echo warm"); code != 0 {
+		t.Fatalf("预热失败 exit=%d out=%q", code, out)
+	}
+
+	for _, tc := range []struct {
+		name string
+		wait bool
+		exit int
+	}{
+		{name: "no-wait", exit: 7},
+		{name: "wait-success", wait: true},
+		{name: "wait-failure", wait: true, exit: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"--endpoint", endpoint, "--detach", "--json"}
+			if tc.wait {
+				args = append(args, "--wait")
+			}
+			args = append(args, "-c", fmt.Sprintf("echo CHILD-ONLY; exit %d", tc.exit))
+			cmd := exec.Command(exe, args...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			wantCode := 0
+			if tc.wait {
+				wantCode = tc.exit
+			}
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantCode {
+				t.Fatalf("预期父进程 exit=%d,实际 err=%v,stderr=%q", wantCode, err, stderr.String())
+			}
+			var report struct {
+				PID  int             `json:"pid"`
+				Log  string          `json:"log"`
+				Wait *bool           `json:"wait"`
+				Exit json.RawMessage `json:"exit"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+				t.Fatalf("stdout 应当是单个 JSON 对象: %v; stdout=%q", err, stdout.String())
+			}
+			if report.PID <= 0 || !filepath.IsAbs(report.Log) || report.Wait == nil || *report.Wait != tc.wait {
+				t.Fatalf("父进程元数据不正确: %s", stdout.String())
+			}
+			if (tc.wait && string(report.Exit) != strconv.Itoa(tc.exit)) || (!tc.wait && report.Exit != nil) {
+				t.Fatalf("父进程 JSON 里的 exit 不正确: %s", stdout.String())
+			}
+			if wantCode == 0 && stderr.Len() != 0 {
+				t.Fatalf("JSON 模式下父进程成功时 stderr 应为空: %q", stderr.String())
+			}
+			if wantCode != 0 && !strings.Contains(stderr.String(), fmt.Sprintf("退出码=%d", wantCode)) {
+				t.Fatalf("子进程失败诊断应保留在 stderr: %q", stderr.String())
+			}
+			// 不等待时子进程可能尚未写日志;等子进程输出实际落盘,而不是睡固定时长。
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				data, err := os.ReadFile(report.Log)
+				if err == nil && bytes.Contains(data, []byte("CHILD-ONLY")) {
+					break
+				}
+				if tc.wait || time.Now().After(deadline) {
+					t.Fatalf("子进程输出未落进日志: %v; data=%q", err, data)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+	}
 }
 
 // ---- kill 内建的端到端(两条都只杀**测试自己拉起**的进程) ----

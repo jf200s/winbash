@@ -52,7 +52,7 @@ go build -o winbash.exe ./cmd/winbash
 | 参数 | 说明 |
 |---|---|
 | `-c` / `--script` | 要执行的脚本(也可以直接写位置参数:`winbash ls -l`)。**-c 后面的位置参数**按真 bash 语义绑成 $0/$1…(`winbash -c 'echo $0 $1' foo bar` 输出 `foo bar`,与 `bash -c` 及脚本文件路径的绑法一致;修之前它们被静默扔掉)。参数按参数传,引号与空格原样保留。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,不会顺带执行脚本 |
-| `--json` / `-j` | 输出类型化 JSON 数组。**是整次调用的开关,写在 `-c` 之前**。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,`--status` 的输出也不是 JSON |
+| `--json` / `-j` | 输出类型化 JSON 数组。与 `--detach` 同用时,父进程 stdout 改为单个状态对象(`pid` / `log` / `wait`,等待时另带 `exit`),子进程的实际输出仍进日志。**是整次调用的开关,写在 `-c` 之前**。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,`--status` 的输出也不是 JSON |
 | `--serve` | 前台运行 daemon |
 | `--stop` / `--status` | 停掉 / 查看 daemon(都不会把它拉起来)。两者都有 **5 s 上限**(`client.manageTimeout`),但那是**最后的保险**,不是常态:并发化之后它们**不再排队** —— op 分派在会话队列**之前**(见 `daemon.handleConn`),所以 daemon 正被一条长命令占着时它们仍会**立刻**返回真状态。5 s 只在 daemon 卡在关停这类极端情况下才兑现(端到端测试 `TestManageCommandsDoNotQueueBehindLongCommand` 钉着「忙时立刻返回」)。**`--stop` 的执行语义**:先把监听关掉、端口文件删掉(client 收到 OK 时 daemon 已经"消失"),再给正在跑的命令 **5 s 宽限**(`daemon.stopGrace`)让它收尾,到点仍在跑的会被取消 |
 | `--endpoint` | 端口文件路径,默认 `%TEMP%\winbash-<用户名>.port`(按用户名区分,同机多用户不互踩)。文件里是**两行**:地址 + 随机 token |
@@ -101,6 +101,13 @@ winbash: --detach --wait: 子进程 pid=12345 已结束,退出码=7
 父进程此时会 `Wait` 子进程,并以**它的退出码**退出(`exit 7` → 父进程 7;语法错 → 与直接跑
 同码;`Wait()` 返回非 `ExitError` 的失败、或 `ExitCode()` 给出非正值时 → 确定的非零码 `1`)。
 `--wait` 不转发给子进程,单独给或重复给都是 `exit 2`。不带 `--wait` 的行为一字不变。
+
+和 `--json` 同用时,父进程的 stdout 只输出一个 JSON 对象,不打印人读的启动文案:
+`{"pid":12345,"log":"C:\\Temp\\winbash-detach-4217712507.log","wait":false}`。
+加 `--wait` 时,对象在子进程结束后输出,`wait` 是 `true`,并包含 `exit`(包括成功的 `0`),
+父进程自己的退出码不变。JSON 模式下等待成功时父进程不写 stderr,失败时仍保留诊断。
+子进程的实际输出仍在日志里,`--json` 也仍然传给子进程。
+拉起失败时没有 pid,因此不输出这个对象,错误照旧写 stderr。
 
 日志回收:每次启动 `--detach` 时(**默认不带 `--wait` 也一样**)先清 `%TEMP%` 下**本工具
 自己命名**的旧日志(`winbash-detach-*.log`,且必须是普通文件),按 mtime 清理后留 **20** 份,
@@ -473,8 +480,10 @@ daemon 会删除端口文件并**拒绝启动**(`--serve` 退出码 1,错误里�
 
 这也意味着两类环境会从「能用」变成「拒绝启动」:`USERNAME` 缺失的服务账户/计划任务,
 以及 `--endpoint` 指向 FAT32 / exFAT / 部分网络共享这类不支持 ACL 的卷。经 client 自动
-拉起 daemon 时,client 会等满 20s 后报一句泛化的 `client: daemon 在 20s 内没有起来`
-(不会点名 ACL 失败)。
+拉起 daemon 时，若子进程在就绪前退出，client 立即报告退出原因和最多 4 KiB 的 stderr 尾部
+（例如缺少 `USERNAME` 或 ACL 收紧失败）。仍在运行但未就绪时，保留 20s 启动等待上限。
+启动完成后，自动拉起的 daemon 将 stderr 切换回 `NUL`，不依赖调用方的管道、不落盘。
+手动运行 `--serve` 时，stderr 仍写到调用方指定的目的地。
 
 ## 嵌套调用
 
@@ -675,3 +684,16 @@ $env:WINBASH_BENCH=1; go test ./cmd/winbash/ -run Latency -v
 约束:**唯一直接依赖**是 `mvdan.cc/sh/v3`(实测带入 `golang.org/x/sys`、`golang.org/x/term` 两个间接依赖)。
 依赖镜像要设 `GOPROXY=https://goproxy.cn,direct`(`proxy.golang.org` 在本机不通)。
 设计文档与实现计划在 `docs/superpowers/` 下。
+
+### 验收：中文路径下的 Git Bash 探测
+
+在已使用 OEM CP936 的 Windows 上，从 `winbash/` 运行下面两条。无需修改系统区域设置、控制台代码页或注册表：
+
+```powershell
+go test ./internal/winprobe -run '^TestDecodeProbeOutput$' -count=1 -v
+go test ./internal/shell -run '^TestBuildSearchPathFindsChineseGitViaWhereOnCP936$' -count=1 -v
+```
+
+- 第一条用固定的 CP936 字节验证解码，在其他 Windows 代码页上也能运行。
+- 第二条在临时的 `工具\Git` 下创建占位文件，调用系统 `where.exe`，验证实际搜索路径的首项是该临时安装的 `usr\bin`。占位文件不会被执行；非 CP936 环境会显示 `SKIP`，不算通过这条实测。
+- 如果手边已有装在中文目录的 Git for Windows，可另用 `where.exe git` 与 `reg query HKLM\SOFTWARE\GitForWindows /v InstallPath` 核对探测来源；如果是仅当前用户安装，把 `HKLM` 换成 `HKCU`。若标准安装目录先命中，不要把结果算作动态探测验证。

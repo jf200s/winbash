@@ -26,7 +26,7 @@ winbash --json -c 'sys mem'        # 类型化 JSON 输出
 
 | 路径 | 是什么 |
 |---|---|
-| [`winbash/`](winbash/) | 全部源码（Go，11 个包） |
+| [`winbash/`](winbash/) | 全部源码（Go，12 个包） |
 | [`winbash/README.md`](winbash/README.md) | **主文档（上手手册）**：怎么调、四层怎么分 |
 | [`winbash/已知差异与限制.md`](winbash/已知差异与限制.md) | **差异档案**：和真 bash 差在哪、每条差异的回归测试在哪 |
 | [`docs/superpowers/`](docs/superpowers/) | 设计文档与实施计划 |
@@ -97,7 +97,7 @@ Windows 程序抢走；以及每条命令省掉一次语法切换。
 | 项 | 值 |
 |---|---|
 | 生产代码 / 测试代码 | 测试代码多于生产代码（具体行数与比例不再记录 —— 代码在长，行数指标必然过时） |
-| 包 | 11 个 |
+| 包 | 12 个 |
 | 唯一直接依赖 | `mvdan.cc/sh/v3 v3.14.1` —— **本地打过补丁**，见 [`winbash/third_party/mvdan-sh/WINBASH-PATCH.md`](winbash/third_party/mvdan-sh/WINBASH-PATCH.md) |
 | 门禁 | `go test ./... -count=1` 全绿 + `smoke-gitbash.sh`（必须从真 Git Bash 跑） |
 
