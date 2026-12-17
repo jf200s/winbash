@@ -624,6 +624,13 @@ go test ./internal/shell/ -run '^$' -bench BenchmarkSessionRun -benchtime=200x
 **会话级状态**(常驻会话的必然结果,不是 bug):`set -e`、`trap`、**变量**、**函数**都**跨命令持久**。
 `bash -c` 每条都是新进程,所以这一点与它不同——一条命令里的 `set -e` 会影响**后续所有命令**。
 
+**检查与清除**:`EXIT` trap 在每次脚本执行结束时触发,不是等到 daemon 停止才触发。
+`winbash --status` 在原有输出后给每个已创建的会话追加一行,例如
+`shell_session="" busy=false errexit=true trap_exit=true trap_err=false`。
+空名是默认会话;`errexit` 对应 `set -e`,另两项表示是否设了非空的 `EXIT` / `ERR` 回调。
+查询不执行脚本,也不打印回调内容。`busy=true` 时显示上一条完成的命令留下的状态;
+`--fresh` 不改持久状态。要在原会话中清除这三项,执行 `set +e; trap - EXIT; trap - ERR`。
+
 **会话里的 `export PATH` 即时生效**(2026-10-31):命令定位(③ 层)与子进程 / ② 层拿到的
 PATH 跟着**重派生**,Git Bash 的 `usr\bin` 恒在最前 —— `xargs` 等「子进程再 exec」的场景
 不受影响。两个形式细节:会话 PATH 是 **Windows 形式**(`;` 分隔),拼接新目录写

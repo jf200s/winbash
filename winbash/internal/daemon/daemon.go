@@ -94,11 +94,12 @@ type sessionEntry struct {
 
 	// busy 表示这条会话此刻有一个 job 在跑(受 daemon.mu 保护)。
 	busy bool
-	// snapDir / snapPwsh 是上一次 job 结束时的状态快照。
+	// snapDir / snapPwsh / snapOptions 是上一次 job 结束时的状态快照。
 	// 为什么要快照:--status 不再排队,它会与 job **并发**执行,而 shell.Session 明确
 	// 不并发安全(见 Session 的注释)—— busy 时直接读 Dir()/EngineStatus() 就是数据竞争。
-	snapDir  string
-	snapPwsh string
+	snapDir     string
+	snapPwsh    string
+	snapOptions shell.OptionState
 
 	// stopped 表示该会话已禁止新投递,worker 正在或已经退出(受 daemon.mu 保护)。
 	//
@@ -688,8 +689,9 @@ func (d *daemon) pickSession(name string, deadline time.Time) (*sessionEntry, er
 		workerDone: make(chan struct{}),
 		retire:     make(chan struct{}),
 		// 建会话这一刻没有任何 job 在跑,是安全读 Session 字段的时机之一。
-		snapDir:  sess.Dir(),
-		snapPwsh: sess.EngineStatus(),
+		snapDir:     sess.Dir(),
+		snapPwsh:    sess.EngineStatus(),
+		snapOptions: sess.OptionState(),
 	}
 
 	d.mu.Lock()
@@ -832,6 +834,7 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 		// 快照在锁外取(它可能碰到 ② 层连接的内部锁),但必须在这个 goroutine 里取:
 		// 同会话只有一个 worker,此刻没有任何人正用这条 Session —— 这是唯一能安全读
 		// 它字段的时刻。取完再进锁写回 entry,给 --status 用(见 statusText)。
+		options := e.sess.OptionState()
 		dir, pwsh := e.sess.Dir(), e.sess.EngineStatus()
 		d.mu.Lock()
 		d.running--
@@ -847,6 +850,7 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 		// `go test` / 构建跑完之后,常驻 daemon 立刻消失、白丢一次冷启。
 		d.lastUsed = time.Now()
 		e.snapDir, e.snapPwsh = dir, pwsh
+		e.snapOptions = options
 		d.mu.Unlock()
 	}()
 
@@ -1007,16 +1011,23 @@ func (d *daemon) statusText(conn net.Conn) string {
 	// 非默认会话的明细:名字 + pwsh 状态 + 空闲秒数。排序后输出,便于对比与测试。
 	names := make([]string, 0, len(d.sessions))
 	for name := range d.sessions {
-		if name == "" {
-			continue // 默认会话已经在上面那几行了
-		}
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
+		if name == "" {
+			continue // 默认会话已经在上面那几行了
+		}
 		e := d.sessions[name]
 		_, st := entryStatusLocked(e, "pwsh=not-started")
 		fmt.Fprintf(&b, "session=%s %s idle=%ds\n", e.name, st, int(time.Since(e.lastUsed).Seconds()))
+	}
+	// 在旧行之后追加。只读 worker 留下的快照,不执行会触发 EXIT 的探测脚本。
+	for _, name := range names {
+		e := d.sessions[name]
+		s := e.snapOptions
+		fmt.Fprintf(&b, "shell_session=%q busy=%t errexit=%t trap_exit=%t trap_err=%t\n",
+			name, e.busy, s.Errexit, s.TrapExit, s.TrapErr)
 	}
 	return b.String()
 }
