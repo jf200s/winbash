@@ -102,7 +102,13 @@ echo "-- 第二类:值正确性(本项目的灵魂)"
 check "DWORD 是十进制 10"   "1"     "$(wb -c 'reg get "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" CurrentMajorVersionNumber' | grep -c '	10$')"
 check "输出里没有 0x"       "0"     "$(wb -c 'reg get "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"' | grep -c '0x')"
 check "内存是原始字节"      "1"     "$(wb -c 'sys mem' | grep -cE '^TotalBytes	[0-9]{9,}$')"
-check "sys disk 无单位后缀" "0"     "$(wb -c 'sys disk' | grep -cE '\b(GB|MB|KB)\b')"
+# 只查「没有单位」会让命令失败、空输出也通过。单独取退出码,再校验每个卷的两列容量。
+disk="$(wb -c 'sys disk')"
+check "sys disk 退出码" "0" "$?"
+check "sys disk 容量是原始字节" "ok" "$(awk -F'\t' '
+    NF != 3 || $1 == "" || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ { print "invalid row " NR ": " $0; bad=1; exit }
+    END { if (NR && !bad) print "ok" }
+' <<< "$disk")"
 check "服务状态是可读词"    "1"     "$(wb -c 'svc status W32Time' | grep -cE '^W32Time	(Stopped|Running)	')"
 check "StartType 不是数字"  "0"     "$(wb -c 'svc list' | awk -F'\t' '{print $3}' | grep -cE '^[0-9]+$')"
 check "ps 内存是纯字节数"   "1"     "$(wb -c 'ps pwsh' | head -1 | grep -cE '^[0-9]+	pwsh	[0-9]+$')"
