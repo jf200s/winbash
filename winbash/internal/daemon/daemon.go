@@ -87,6 +87,10 @@ type sessionEntry struct {
 	// workerDone 在 worker 真的退出后关闭 —— 关 Session 之前要等它,
 	// 否则会与一次正在执行的 Run 撞上(见 closeSessions)。
 	workerDone chan struct{}
+	// retire 只在显式释放空闲会话时关闭。inFlight 和 stopped 与投递共用 daemon.mu。
+	// 不能只看 busy 和 len(jobs):worker 已经取走、尚未标 busy 时二者都为零。
+	retire   chan struct{}
+	inFlight int
 
 	// busy 表示这条会话此刻有一个 job 在跑(受 daemon.mu 保护)。
 	busy bool
@@ -96,7 +100,7 @@ type sessionEntry struct {
 	snapDir  string
 	snapPwsh string
 
-	// stopped 表示该会话的 worker 已经退出、不再接受任何 job(受 daemon.mu 保护)。
+	// stopped 表示该会话已禁止新投递,worker 正在或已经退出(受 daemon.mu 保护)。
 	//
 	// 它与 jobs 的 send 必须在**同一个临界区**里判断 —— 这正是 submit 存在的理由:
 	// 若先判后发,worker 可能在两者之间退出并排空,于是 job 落进一个没有接收者的
@@ -124,6 +128,8 @@ type daemon struct {
 	// —— 旧实现把 idle 挂在 Accept 的 deadline 上,任何连接都会重置它,那才是原本的语义。
 	lastUsed time.Time
 
+	// 单独摘下的会话也必须在进程退出前收尾。Add 与 takeSessions 置 stopping 共用 mu。
+	retiring sync.WaitGroup
 	stopOnce sync.Once
 	done     chan struct{} // shutdown 开始时关闭
 	stopCtx  context.Context
@@ -404,7 +410,6 @@ func (d *daemon) runShutdown(grace time.Duration) {
 // 赋值形成数据竞争),摘不到的那条路径就什么都不做。
 func (d *daemon) takeSessions() []*sessionEntry {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	// 置 stopping:pickSession 从此拒绝建新会话。
 	// 少了这一步会漏:pickSession 与这里都在 mu 下,但若只在"摘表"时清空 map,
 	// 一个正在 pickSession 里建会话的请求会在摘表之后把新 entry 塞回一张已空的表
@@ -415,6 +420,8 @@ func (d *daemon) takeSessions() []*sessionEntry {
 		entries = append(entries, e)
 		delete(d.sessions, name)
 	}
+	d.mu.Unlock()
+	d.retiring.Wait() // stopping 已置位,不会再有新的 Add。
 	return entries
 }
 
@@ -462,7 +469,7 @@ func (d *daemon) waitWorker(e *sessionEntry, deadline time.Time) bool {
 
 // handleConn 处理一条连接:读请求 → 鉴权 → op 分派 → 投递到会话队列。
 //
-// 这个函数**只做不阻塞的事**:真正的脚本执行在会话 worker 里(见 runJob)。
+// 脚本执行在会话 worker 里(见 runJob)。单独释放只等目标会话清理,期间不持全局锁。
 // 所以一条卡住的连接、一条长命令都不再能拖住别人。
 func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 	// 先挂上读预算再去读请求:没有它,一个只连不说活的连接会白占一个 goroutine
@@ -514,6 +521,15 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 		// 正在跑的命令由 runShutdown 给 stopGrace 宽限,不会因为这条 --stop 被砍断。
 		d.shutdown(stopGrace)
 		_ = writeResponse(conn, ipc.Response{OK: true, Exit: 0})
+		closeConnGracefully(conn)
+		return
+
+	case "forget-session":
+		resp := ipc.Response{OK: true, Out: []byte(req.Session)}
+		if err := d.forgetSession(req.Session); err != nil {
+			resp = ipc.Response{Exit: 1, Errors: []string{"daemon: " + err.Error()}}
+		}
+		_ = writeResponse(conn, resp)
 		closeConnGracefully(conn)
 		return
 
@@ -609,7 +625,7 @@ func (d *daemon) submit(e *sessionEntry, j job) error {
 		return fmt.Errorf("daemon 正在退出")
 	}
 	if e.stopped {
-		return fmt.Errorf("会话 %q 已停止接收请求(daemon 正在退出)", e.name)
+		return fmt.Errorf("会话 %q 已停止接收请求(会话已释放或 daemon 正在退出)", e.name)
 	}
 	if err := checkDeadline(j.deadline); err != nil {
 		return err
@@ -618,6 +634,7 @@ func (d *daemon) submit(e *sessionEntry, j job) error {
 	case e.jobs <- j:
 		d.running++
 		e.lastUsed = time.Now()
+		e.inFlight++
 		return nil
 	default:
 		return fmt.Errorf("会话 %q 的队列已满(每个会话最多排 64 条)。\n"+
@@ -661,6 +678,7 @@ func (d *daemon) pickSession(name string, deadline time.Time) (*sessionEntry, er
 		jobs:       make(chan job, 64),
 		lastUsed:   time.Now(),
 		workerDone: make(chan struct{}),
+		retire:     make(chan struct{}),
 		// 建会话这一刻没有任何 job 在跑,是安全读 Session 字段的时机之一。
 		snapDir:  sess.Dir(),
 		snapPwsh: sess.EngineStatus(),
@@ -702,8 +720,8 @@ func (d *daemon) pickSession(name string, deadline time.Time) (*sessionEntry, er
 			d.mu.Unlock()
 			_ = sess.Close()
 			return nil, fmt.Errorf("具名会话数已达上限 %d(每个会话一个独立 shell 会话,"+
-				"用到 ② 层时还会各持一个常驻 pwsh)。\n怎么办: 先 `winbash --stop` 清空,"+
-				"或者复用已有的会话名", maxSessions)
+				"用到 ② 层时还会各持一个常驻 pwsh)。\n怎么办: 用 `winbash --status` 查看并复用已有会话名,"+
+				"或用 `winbash --forget-session <名>` 释放空闲会话;仅在要清空所有会话时使用 `winbash --stop`", maxSessions)
 		}
 	}
 
@@ -719,7 +737,7 @@ func (d *daemon) pickSession(name string, deadline time.Time) (*sessionEntry, er
 // 为什么不用一把 mutex 串行整条会话:mutex 不保证先来先服务,同一会话里
 // `X=1` 与 `echo $X` 一旦乱序就是静默的状态损坏(见 sessionEntry)。
 //
-// 退出条件只有 d.done(队列**不**会 close):关闭一个还有人在投递的 channel 会 panic
+// 退出条件是 d.done 或单独释放的 e.retire(队列**不**会 close):关闭一个还有人在投递的 channel 会 panic
 // —— "select 里有 done 分支"挡不住这一点,两个 case 同时就绪时运行时会随机选,
 // 选中 send 分支就是 send on closed channel。所以关停改用 done 通知 + stopped 标志。
 //
@@ -729,6 +747,9 @@ func (d *daemon) serveSession(e *sessionEntry) {
 	defer close(e.workerDone)
 	for {
 		select {
+		case <-e.retire:
+			// 释放前已在锁内禁止新投递,且没有尚未完成的 job。
+			return
 		case <-d.done:
 			d.stopAcceptingJobs(e)
 			d.rejectQueued(e)
@@ -742,7 +763,7 @@ func (d *daemon) serveSession(e *sessionEntry) {
 				d.stopAcceptingJobs(e)
 				d.rejectQueued(e)
 				// 把手里这条也拒掉 —— 它还没开始跑,不该被算成"执行过"。
-				d.rejectJob(j)
+				d.rejectJob(e, j)
 				return
 			default:
 			}
@@ -761,9 +782,10 @@ func (d *daemon) stopAcceptingJobs(e *sessionEntry) {
 // rejectJob 把一条还没开始跑的 job 答复成「正在退出」。
 //
 // 它不该计入 running(从没执行过),由这里减回去 —— 与 submit 里的 +1 配对。
-func (d *daemon) rejectJob(j job) {
+func (d *daemon) rejectJob(e *sessionEntry, j job) {
 	d.mu.Lock()
 	d.running--
+	e.inFlight--
 	d.mu.Unlock()
 
 	_ = writeResponse(j.conn, ipc.Response{
@@ -779,7 +801,7 @@ func (d *daemon) rejectQueued(e *sessionEntry) {
 	for {
 		select {
 		case j := <-e.jobs:
-			d.rejectJob(j)
+			d.rejectJob(e, j)
 		default:
 			return
 		}
@@ -805,6 +827,7 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 		dir, pwsh := e.sess.Dir(), e.sess.EngineStatus()
 		d.mu.Lock()
 		d.running--
+		e.inFlight--
 		e.busy = false
 		e.lastUsed = time.Now()
 		// **d.lastUsed 也要在收工时刷一次**,这一点不能省:

@@ -660,6 +660,24 @@ func TestSessionLimitIsRejected(t *testing.T) {
 		t.Errorf("lim-01 的状态丢了(got %q):说明上限触发时回收了已有会话,"+
 			"而那是静默销毁状态", got)
 	}
+
+	// 只有显式释放才会腾出名额;不能因 WINBASH_SESSION_NAME 而删掉 lim-01。
+	if !strings.Contains(out, "--status") || !strings.Contains(out, "--forget-session") {
+		t.Errorf("上限错误没有单独释放指引: %q", out)
+	}
+	t.Setenv("WINBASH_SESSION_NAME", "lim-01")
+	if out, code := runWinbash(t, exe, endpoint, "--forget-session", "lim-02"); code != 0 {
+		t.Fatalf("释放 lim-02 失败: exit=%d out=%q", code, out)
+	}
+	if out, code := runWinbash(t, exe, endpoint, "--forget-session", "lim-02"); code != 1 {
+		t.Fatalf("重复释放应报不存在: exit=%d out=%q", code, out)
+	}
+	if out, code := runWinbash(t, exe, endpoint, "--session", "lim-17", "-c", "true"); code != 0 {
+		t.Fatalf("未腾出名额: exit=%d out=%q", code, out)
+	}
+	if out, code := runWinbash(t, exe, endpoint, "--session", "lim-01", "-c", "echo $MARK"); code != 0 || strings.TrimSpace(out) != "kept" {
+		t.Fatalf("释放其他会话不应破坏 lim-01: exit=%d out=%q", code, out)
+	}
 }
 
 // waitForFile 等一个文件出现(最多 timeout)。用它确认"长命令真的开始执行了",
