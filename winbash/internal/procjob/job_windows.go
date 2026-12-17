@@ -16,6 +16,7 @@ var (
 	assignJob    = kernel32.NewProc("AssignProcessToJobObject")
 	terminateJob = kernel32.NewProc("TerminateJobObject")
 	queryJob     = kernel32.NewProc("QueryInformationJobObject")
+	inJob        = kernel32.NewProc("IsProcessInJob")
 )
 
 // Run 仅用于 ③ 层执行的外部命令；不包裹 daemon、常驻引擎或 --detach 的启动器。
@@ -63,6 +64,14 @@ func (j windowsJob) close() error { return syscall.CloseHandle(syscall.Handle(j)
 // 但取消只能终止引擎进程，不能沿用前一次的 Job。
 func (r *Resident) Prepare(p *os.Process) error {
 	return r.prepare(p, newWindowsJob)
+}
+
+func (j windowsJob) contains(processHandle uintptr) (bool, error) {
+	var member int32 // Win32 BOOL
+	if ok, _, err := inJob.Call(processHandle, uintptr(j), uintptr(unsafe.Pointer(&member))); ok == 0 {
+		return false, fmt.Errorf("查询 Job 成员: %w", err)
+	}
+	return member != 0, nil
 }
 
 func (j windowsJob) alone(p *os.Process) (bool, error) {

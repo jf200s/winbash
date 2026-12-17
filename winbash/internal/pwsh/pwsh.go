@@ -361,7 +361,8 @@ func (c *Conn) call(ctx context.Context, req request) (response, error) {
 		if jobErr != nil {
 			return response{}, fmt.Errorf("pwsh: 等待响应取消: %w (后代可能仍在运行: %w)", ctx.Err(), jobErr)
 		}
-		return response{}, fmt.Errorf("pwsh: 等待响应取消: %w", ctx.Err())
+		// 引擎加入 Job 不代表宿主一定让新进程继承它；不能以 Terminate 成功推断整棵树都已退出。
+		return response{}, fmt.Errorf("pwsh: 等待响应取消: %w (未继承当前 Job 的后代可能仍在运行)", ctx.Err())
 	}
 }
 

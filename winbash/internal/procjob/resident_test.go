@@ -10,6 +10,7 @@ import (
 type fakeResidentJob struct {
 	assignErr, queryErr      error
 	hasOthers                bool
+	members                  map[uintptr]bool
 	assigned, killed, closed int
 }
 
@@ -17,6 +18,38 @@ func (j *fakeResidentJob) assign(*os.Process) error        { j.assigned++; retur
 func (j *fakeResidentJob) alone(*os.Process) (bool, error) { return !j.hasOthers, j.queryErr }
 func (j *fakeResidentJob) terminate() error                { j.killed++; return nil }
 func (j *fakeResidentJob) close() error                    { j.closed++; return nil }
+
+func (j *fakeResidentJob) contains(h uintptr) (bool, error) { return j.members[h], j.queryErr }
+
+func TestResidentMembershipUsesCancellationTarget(t *testing.T) {
+	const engine, old, current = 1, 2, 3
+	for _, inherits := range []bool{false, true} {
+		var r Resident
+		outer := &fakeResidentJob{hasOthers: true, members: map[uintptr]bool{engine: true, old: true}}
+		inner := &fakeResidentJob{members: map[uintptr]bool{engine: true, current: inherits}}
+		for _, j := range []*fakeResidentJob{outer, inner} {
+			if err := r.prepare(nil, func() (residentJob, error) { return j, nil }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for h, want := range map[uintptr]bool{engine: true, old: false, current: inherits} {
+			if got, err := r.Contains(h); err != nil || got != want {
+				t.Fatalf("继承=%v, 句柄=%d: 属于本次 Job=%v, err=%v", inherits, h, got, err)
+			}
+		}
+		inner.queryErr = os.ErrPermission
+		if _, err := r.Contains(current); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("查询失败不能当作未继承: %v", err)
+		}
+		if err := r.Terminate(); err != nil || outer.killed != 0 || inner.killed != 1 {
+			t.Fatalf("无论后代是否继承，都只能终止内层: %v, outer=%+v, inner=%+v", err, outer, inner)
+		}
+		if _, err := r.Contains(engine); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("已解除的 Job 不再是取消目标: %v", err)
+		}
+		r.Close()
+	}
+}
 
 func TestResidentJobBoundedReuse(t *testing.T) {
 	var r Resident
@@ -85,6 +118,9 @@ func TestResidentJobFailuresDisarmOldJob(t *testing.T) {
 				}
 				return second, nil
 			})
+			if _, e := r.Contains(1); !errors.Is(e, os.ErrClosed) {
+				t.Fatalf("降级时不能把原 Job 当成本次取消目标: %v", e)
+			}
 			if !errors.Is(err, os.ErrPermission) || r.Terminate() == nil {
 				t.Fatalf("应当降级: %v", err)
 			}

@@ -9,6 +9,7 @@ import (
 type residentJob interface {
 	processJob
 	alone(*os.Process) (bool, error)
+	contains(processHandle uintptr) (bool, error)
 }
 
 // Resident 服务一个串行、一问一答的常驻进程。零值可用。一次只能有一个请求；
@@ -62,7 +63,20 @@ func (r *Resident) prepare(p *os.Process, create func() (residentJob, error)) er
 	return nil
 }
 
+// Contains 查询给定进程句柄是否属于本次取消的目标 Job（不是任意外层 Job）。
+// 只用于诊断；调用方须在调用期间保持句柄有效。没有可终止的 Job 时返回 os.ErrClosed，
+// 区分“无法查询”和“已确认不在 Job 中”。
+func (r *Resident) Contains(processHandle uintptr) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.armed {
+		return false, os.ErrClosed
+	}
+	return r.job.contains(processHandle)
+}
+
 // Terminate 只用于当前正在执行且已取消的请求。随后必须废弃此引擎。
+// 成功只代表 Job 终止请求成功，无法据此推断所有后代都继承了这个 Job。
 func (r *Resident) Terminate() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
