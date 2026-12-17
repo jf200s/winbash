@@ -32,6 +32,8 @@ import (
 	"unicode/utf16"
 
 	_ "embed"
+
+	"winbash/internal/procjob"
 )
 
 //go:embed session.ps1
@@ -95,6 +97,7 @@ type Conn struct {
 	stdin  io.WriteCloser
 	reader *bufio.Reader
 	stderr *tailBuffer
+	job    procjob.Resident
 
 	mu    sync.Mutex
 	calls int
@@ -145,6 +148,8 @@ func Start() (*Conn, error) {
 	// 留最后几 KB 作为线索,出错时附在错误信息里。
 	tail := &tailBuffer{limit: stderrKeep}
 	cmd.Stderr = tail
+	// 独立运行的后代可能继承 stderr；引擎退出后不要无限等待复制协程。
+	cmd.WaitDelay = closeBudget / 2
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("pwsh: 启动 %s 失败: %w", cmd.Path, err)
@@ -218,7 +223,11 @@ func (c *Conn) RunInEnv(ctx context.Context, cwd string, env []string, script st
 	defer c.injectedMu.Unlock()
 	req.Unset = c.namesToUnset(env)
 	resp, err := c.call(ctx, req)
-	c.recordInjected(env, err == nil)
+	// 排队取消的请求从未传给引擎，不能把它的变量记成已注入；发出后才取消
+	// 则整个引擎已经失效，也无需维护记录。
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		c.recordInjected(env, err == nil)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -294,6 +303,18 @@ func (c *Conn) call(ctx context.Context, req request) (response, error) {
 	if err != nil {
 		return response{}, fmt.Errorf("pwsh: 编码请求: %w", err)
 	}
+	// 排队期间已取消：既不要发帧触发脚本副作用，也不该废弃健康的连接。
+	if err := ctx.Err(); err != nil {
+		return response{}, fmt.Errorf("pwsh: 请求未发送: %w", err)
+	}
+	// ping 不执行用户脚本。握手时 pwsh 还在初始化，此时分组会把启动期后代
+	// 当作上一帧遗留，可能在前两个执行帧之间就耗尽两层 Job。
+	ping := req.Op == "ping"
+	var jobErr error
+	if !ping {
+		// 仍在发送执行帧前分组，不能等到脚本已开始派生。
+		jobErr = c.job.Prepare(c.cmd.Process)
+	}
 	if err := writeFrame(c.stdin, body); err != nil {
 		c.dead.Store(true)
 		return response{}, fmt.Errorf("pwsh: 写请求失败: %w%s", err, c.stderr.hint())
@@ -334,8 +355,23 @@ func (c *Conn) call(ctx context.Context, req request) (response, error) {
 		// 关闭放在后台:超时已经是调用方在等,再让它同步等 pwsh 退出(最多 closeBudget)
 		// 等于把「等待」翻倍。dead 已经置位,后续调用会立刻拿到明确错误。
 		c.dead.Store(true)
+		if !ping && jobErr == nil {
+			jobErr = c.job.Terminate()
+		}
+		if ping || jobErr != nil {
+			if err := c.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				jobErr = errors.Join(jobErr, fmt.Errorf("直接终止引擎也失败: %w", err))
+			}
+		}
 		go func() { _ = c.Close() }()
-		return response{}, fmt.Errorf("pwsh: 等待响应超时: %w", ctx.Err())
+		if ping {
+			return response{}, fmt.Errorf("pwsh: 握手取消: %w", errors.Join(ctx.Err(), jobErr))
+		}
+		if jobErr != nil {
+			return response{}, fmt.Errorf("pwsh: 等待响应取消: %w (后代可能仍在运行: %w)", ctx.Err(), jobErr)
+		}
+		// 引擎加入 Job 不代表宿主一定让新进程继承它；不能以 Terminate 成功推断整棵树都已退出。
+		return response{}, fmt.Errorf("pwsh: 等待响应取消: %w (未继承当前 Job 的后代可能仍在运行)", ctx.Err())
 	}
 }
 
@@ -346,6 +382,7 @@ func (c *Conn) Close() error {
 	var err error
 	c.once.Do(func() {
 		c.dead.Store(true)
+		defer c.job.Close()
 
 		// 关掉 stdin,session.ps1 读帧读到 EOF 就自己退出 —— 不留僵尸 pwsh。
 		_ = c.stdin.Close()
@@ -354,6 +391,10 @@ func (c *Conn) Close() error {
 		go func() { done <- c.cmd.Wait() }()
 		select {
 		case err = <-done:
+			// 引擎已正常退出，只有独立后代还持有输出管道。
+			if errors.Is(err, exec.ErrWaitDelay) {
+				err = nil
+			}
 		case <-time.After(closeBudget):
 			_ = c.cmd.Process.Kill()
 			err = <-done
