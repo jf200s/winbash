@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"winbash/internal/client"
 	"winbash/internal/ipc"
 	"winbash/internal/shell"
 )
@@ -153,6 +154,15 @@ func ServeWithStartupHook(endpoint string, idleTimeout, readTimeout time.Duratio
 	if readTimeout <= 0 {
 		readTimeout = DefaultReadTimeout
 	}
+	// 手动 --serve 与自动拉起共用启动锁。锁从检查旧端点覆盖到发布完成，
+	// 不覆盖 Accept 循环；返回错误时也要放锁。
+	unlock, err := client.LockForServe(endpoint)
+	if err != nil {
+		return fmt.Errorf("daemon: 端口文件 %s: %w", endpoint, err)
+	}
+	release := sync.OnceFunc(unlock)
+	defer release()
+
 	token, err := newToken()
 	if err != nil {
 		return fmt.Errorf("daemon: 生成 token: %w", err)
@@ -245,6 +255,7 @@ func ServeWithStartupHook(endpoint string, idleTimeout, readTimeout time.Duratio
 		stopStop()
 	}()
 
+	release()
 	go d.watchdog()
 
 	for {

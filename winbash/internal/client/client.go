@@ -783,7 +783,7 @@ func ensureDaemonExceptWithStarter(endpoint, deadAddr string, idle time.Duration
 	deadline := time.Now().Add(startupBudget)
 	var holderWait startupBackoff
 	for {
-		release, alreadyUp, err := acquireStartLock(endpoint)
+		release, alreadyUp, err := acquireStartLockExcept(endpoint, deadAddr)
 		if err != nil {
 			return endpointInfo{}, err
 		}
@@ -879,6 +879,12 @@ const staleLockBudget = startupBudget + 10*time.Second
 // 而本项目的硬约束是「唯一直接依赖 mvdan.cc/sh/v3」(x/sys 目前只是它带进来的间接依赖)。
 // 为一把锁破这条约束不划算;O_CREATE|O_EXCL 在 Windows 上同样是原子的。
 func acquireStartLock(endpoint string) (release func(), alreadyUp bool, err error) {
+	return acquireStartLockExcept(endpoint, "")
+}
+
+// 等锁时也必须跳过旧地址，否则「陈锁 + 删不掉的死端点」会反复提前返回
+// alreadyUp，永远走不到下面的陈锁接管。
+func acquireStartLockExcept(endpoint, deadAddr string) (release func(), alreadyUp bool, err error) {
 	path := startLockPath(endpoint)
 	deadline := time.Now().Add(startupBudget)
 	var lockWait startupBackoff
@@ -908,7 +914,7 @@ func acquireStartLock(endpoint string) (release func(), alreadyUp bool, err erro
 
 		// 别人正在拉起 daemon。它一起来端口文件就会出现,所以每一轮都先看这个 ——
 		// 比单纯"等锁消失"更快,也不怕持锁者忘了删锁。
-		if _, rerr := readEndpoint(endpoint); rerr == nil {
+		if info, rerr := readEndpoint(endpoint); trustEndpoint(info, rerr, deadAddr) {
 			return nil, true, nil
 		}
 
@@ -1082,12 +1088,13 @@ func daemonEnv(env []string) []string {
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
 		// Windows 的环境变量名大小写不敏感,比对时必须折成大写。
-		if drop[strings.ToUpper(name)] {
+		if drop[strings.ToUpper(name)] || strings.EqualFold(name, startLockParentEnv) {
 			continue
 		}
 		out = append(out, kv)
 	}
-	return out
+	// 仅自动拉起的 --serve 可借用启动者的锁；子进程还要核对实际父进程和锁文件。
+	return append(out, startLockParentEnv+"="+strconv.Itoa(os.Getpid()))
 }
 
 // serveArgs 拼出拉起的 daemon 的命令行。抽成纯函数是为了能测 ——

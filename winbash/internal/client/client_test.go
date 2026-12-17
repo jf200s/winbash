@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -360,6 +361,7 @@ func TestDaemonEnvDropsSessionNameCaseInsensitively(t *testing.T) {
 	got := daemonEnv([]string{
 		"WINBASH_SESSION_NAME=build",
 		"winbash_session_name=build",
+		"winbash_internal_start_lock_parent=obsolete",
 		`PATH=C:\Windows;C:\Go\bin`,
 		shell.EnvNested + "=1", // 同族但不摘:嵌套过滤是 daemon 内 shell.NewSession 的事
 		"WINBASH_SESSION_TIMEOUT=5m",
@@ -370,6 +372,7 @@ func TestDaemonEnvDropsSessionNameCaseInsensitively(t *testing.T) {
 		shell.EnvNested + "=1",
 		"WINBASH_SESSION_TIMEOUT=5m",
 		`HOME=C:\Users\tester`,
+		startLockParentEnv + "=" + strconv.Itoa(os.Getpid()),
 	}
 	if len(got) != len(want) {
 		t.Fatalf("daemonEnv 产出 %d 项,期望 %d: got %q", len(got), len(want), got)
