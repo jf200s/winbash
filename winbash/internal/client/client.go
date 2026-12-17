@@ -875,7 +875,7 @@ func acquireStartLock(endpoint string) (release func(), alreadyUp bool, err erro
 	deadline := time.Now().Add(startupBudget)
 	var lockWait startupBackoff
 	for {
-		f, oerr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		f, oerr := openStartLock(path, deadline, os.OpenFile)
 		if oerr == nil {
 			pid, stamp := int64(os.Getpid()), time.Now().UnixNano()
 			// 写 pid 与时间戳:除了事后排查"这把锁是谁留下的",release 还要靠
