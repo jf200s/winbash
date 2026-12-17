@@ -21,6 +21,7 @@ import (
 
 	"winbash/internal/client"
 	"winbash/internal/daemon"
+	"winbash/internal/scriptbatch"
 )
 
 // --detach 拉起子进程用的创建旗标(Windows)。与仓库其余 SysProcAttr 用法同一先例:
@@ -98,6 +99,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		forget = name
 		return nil
 	})
+	batch := fs.Bool("batch", false, "从 stdin 读取 UTF-8 JSON 脚本数组，一次请求按顺序执行并返回结果数组")
 	fs.StringVar(&script, "c", "", "要执行的脚本")
 	fs.StringVar(&script, "script", "", "要执行的脚本(同 -c)")
 	fs.BoolVar(&jsonOut, "json", false, "输出类型化 JSON")
@@ -241,6 +243,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// `--json --status` 同样把 --json 静默吞掉。与上面 --fresh/--session 的守卫同一原则:
 	// --serve/--stop/--status 只用于 daemon 管理,组合不合法就响亮拒绝。
 	scriptGiven := explicit["c"] || explicit["script"] || len(fs.Args()) > 0
+	if *batch && (scriptGiven || serve || stop || status || detach || wait.count != 0 || *jsonBatch || explicit["json"] || explicit["j"]) {
+		fmt.Fprintln(stderr, "winbash: --batch 从 stdin 读取脚本数组，不能与 -c、位置参数、管理操作、--detach、--wait、--json 或 --json-batch 同用")
+		return 2
+	}
 	if scriptGiven && (serve || stop || status) {
 		fmt.Fprintln(stderr, "winbash: -c / 位置参数是要执行的脚本;--serve/--stop/--status 只用于 daemon 管理,不能同用")
 		return 2
@@ -305,6 +311,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 	//     $0、arg1 绑成 $1)。修之前它们在这里被静默扔掉 —— 违反「不静默做错事」。
 	// 注意 `-c ''` 这类空脚本仍走拼接分支:那是从前的行为,不趁机改语义。
 	positional := fs.Args()
+	if *batch {
+		if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+			fmt.Fprintln(stderr, "winbash: --batch 需要从管道或文件读入 UTF-8 JSON 脚本数组")
+			return 2
+		}
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, scriptbatch.MaxInput+1))
+		if err != nil {
+			fmt.Fprintln(stderr, "winbash: --batch 读取失败:", err)
+			return 1
+		}
+		script = string(raw)
+		if _, err := scriptbatch.Parse(script); err != nil {
+			fmt.Fprintln(stderr, "winbash:", err)
+			return 2
+		}
+	}
 	if script == "" {
 		script = strings.Join(positional, " ")
 		positional = nil
@@ -329,6 +351,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var opts []client.Option
+	if *batch {
+		opts = append(opts, client.ScriptBatch())
+	}
 	if *jsonBatch {
 		opts = append(opts, client.JSONBatch())
 	}
@@ -357,11 +382,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// 直接写字节,不走 string —— 保证二进制输出不被改写。
 	if len(resp.Out) > 0 {
 		n, err := stdout.Write(resp.Out)
-		if *jsonBatch && (err != nil || n < len(resp.Out)) {
+		if (*batch || *jsonBatch) && (err != nil || n < len(resp.Out)) {
 			if err == nil {
 				err = io.ErrShortWrite
 			}
-			fmt.Fprintln(stderr, "winbash: --json-batch 输出未写完:", err)
+			mode := "--json-batch"
+			if *batch {
+				mode = "--batch"
+			}
+			fmt.Fprintln(stderr, "winbash:", mode, "输出未写完:", err)
 			if resp.Exit == 0 {
 				resp.Exit = 1
 			}

@@ -53,6 +53,7 @@ go build -o winbash.exe ./cmd/winbash
 
 | 参数 | 说明 |
 |---|---|
+| `--batch` | 从 stdin 读 UTF-8 JSON 脚本数组；一批只用一个 CLI 进程、一次请求，按输入顺序返回结果数组。见「批量脚本」 |
 | `-c` / `--script` | 要执行的脚本(也可以直接写位置参数:`winbash ls -l`)。**-c 后面的位置参数**按真 bash 语义绑成 $0/$1…(`winbash -c 'echo $0 $1' foo bar` 输出 `foo bar`,与 `bash -c` 及脚本文件路径的绑法一致;修之前它们被静默扔掉)。参数按参数传,引号与空格原样保留。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,不会顺带执行脚本 |
 | `--json` / `-j` | 输出类型化 JSON 数组。与 `--detach` 同用时,父进程 stdout 改为单个状态对象(`pid` / `log` / `wait`,等待时另带 `exit`),子进程的实际输出仍进日志。**是整次调用的开关,写在 `-c` 之前**。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,`--status` 的输出也不是 JSON |
 | `--serve` | 前台运行 daemon |
@@ -335,6 +336,22 @@ BRE 这一条是修过的:**早先默认按整串字面匹配**,于是这几个�
   `An object at the specified path C:\Users\TESTUS~1 does not exist.`,而同一路径
   `Test-Path` 为真。所以切目录前先 `(Get-Item -LiteralPath ...).FullName` 拿长名;
   `Resolve-Path` / `Convert-Path` 对短名原样返回,只有 `Get-Item` 给长名(都实测过)。
+
+#### 批量脚本：`--batch`
+
+```powershell
+'["v=hello","echo $v","false","echo still-running"]' | .\winbash.exe --fresh --batch
+```
+
+上例第三条退出 1，第四条仍执行。stdout 是一个 JSON 数组，每项含 `exit`、`stdout` 和
+`errors`（该脚本的诊断行和警告）；若 stdout 不是有效 UTF-8，`stdout` 为 `null`，
+原字节在 `stdout_base64`。整次调用取首个非零退出码，全成功才返回 0。
+与 `--json-batch` 不同，**这里执行的是任意普通脚本**，不限于只读查询，只接收可信输入。
+
+- 从文件或管道读到 EOF 后才提交。先校验整个数组格式（1–256 条非空字符串，不能含 NUL，输入最多 1 MiB），再逐项解析执行。脚本本身拿到空 stdin。不能与 `-c`、位置参数、管理动作、`--detach`、`--wait`、`--json` 或 `--json-batch` 同用。
+- 一批对应一个长度前缀请求帧（`op=script-batch`），在同一会话中顺序执行，排队和执行共享一次 `--timeout` 预算，结果收齐后一次返回，不是交互流。目录仅在批首对齐，变量和目录变化会传给下一项。`--fresh` 作用于整批，`--session` 指定持久会话，二者互斥。嵌套调用照旧在本地一次性会话运行。
+- 超时、取消或编码后的结果超过 8 MiB 时不再启动剩余项。批次不是事务，已发生的副作用不会回滚。遇到传输、写出或结果超限错误，可能拿不到完整结果；请检查进程退出码及 stderr，不要自动重放。旧 daemon 不认识新操作时先执行 `winbash --stop`。
+- 在 Windows 上从本目录运行 `py bench-batch.py .\winbash.exe`，用独立热 daemon 对比 100 次直接调用与一批 100 条，报告 5 轮中位数。此处量的是每条脚本的端到端成本，不是纯 TCP 延迟。
 
 #### 批量查询：`--json-batch`
 

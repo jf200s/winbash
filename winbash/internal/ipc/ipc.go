@@ -81,6 +81,11 @@ const (
 // Out 是一份 {ok,exit,results:[{exit,rows}],errors} 文档，Errors 仍供 stderr 用。
 const OpJSONBatch = "json-batch"
 
+// OpScriptBatch 把一个 JSON 脚本数组装进现有长度前缀帧的 Script，
+// 一条连接、一份请求、一份按序结果。不认识该 op 的 daemon 会拒绝，
+// 不把数组误当作 shell 脚本执行。与只读查询 OpJSONBatch 无关。
+const OpScriptBatch = "script-batch"
+
 // Request 是客户端发给 daemon 的一条请求。
 type Request struct {
 	// Proto 是发端的协议版本。daemon 收到与 ProtoVersion 不符的值会响亮报错,
