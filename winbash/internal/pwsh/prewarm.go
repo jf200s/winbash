@@ -17,7 +17,7 @@ type WarmSlot struct {
 
 // NewWarmSlot 不等握手。失败只反映在 Status，不写入任何会话的错误缓存。
 func NewWarmSlot() *WarmSlot {
-	return newWarmSlot(startContext)
+	return newWarmSlot(StartContext)
 }
 
 func newWarmSlot(start func(context.Context) (*Conn, error)) *WarmSlot {

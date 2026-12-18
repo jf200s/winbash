@@ -1097,7 +1097,7 @@ func (s *Session) psEngine(ctx context.Context) (*pwsh.Conn, error) {
 		if c, err := s.standby.Take(ctx); c != nil || err != nil {
 			return c, err
 		}
-		return pwsh.Start()
+		return pwsh.StartContext(ctx)
 	})
 }
 
@@ -1124,8 +1124,9 @@ func (s *Session) getOrStartEngine(start func() (*pwsh.Conn, error)) (*pwsh.Conn
 	}
 	conn, err := start()
 	if err != nil {
-		// 等候预热的请求被取消，不代表引擎本身坏了；下一条请求还可以领取它。
-		if err != context.Canceled && err != context.DeadlineExceeded {
+		// 等候预热的请求/冷启动握手被取消，不代表引擎本身坏了；下一条请求还可以再试。
+		// 用 errors.Is：启动失败可能被 fmt.Errorf("%w") 包装过。
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			s.engineErr = err
 		}
 		return nil, err
