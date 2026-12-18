@@ -55,8 +55,14 @@ func run(ctx context.Context, cmd *exec.Cmd, create func() (processJob, error)) 
 	}
 	// 回调已经开始：先等它归还 Job 的使用权，再由 defer 关闭句柄。
 	cleanupErr := <-done
-	if err == nil {
-		err = ctx.Err()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// 被取消/超时终止的进程通常以 *exec.ExitError(exit 1) 结束;保留它
+		// 作为诊断信息,同时让 errors.Is 能识别 context.Canceled /
+		// context.DeadlineExceeded,上层才能区分主动取消与命令自身退 1。
+		if err != nil {
+			return errors.Join(ctxErr, err), cleanupErr
+		}
+		return ctxErr, cleanupErr
 	}
 	return err, cleanupErr
 }
