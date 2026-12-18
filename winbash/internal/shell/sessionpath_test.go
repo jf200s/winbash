@@ -280,20 +280,18 @@ func TestPipelineSegmentsKeepOwnPathSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	selfBytes, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatalf("read test binary: %v", err)
+	}
 	makeDir := func(mode string) string {
 		dir := filepath.Join(t.TempDir(), "bin-"+mode)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		dst := filepath.Join(dir, "wb-pipe-probe.exe")
-		if err := os.Link(self, dst); err != nil {
-			data, rerr := os.ReadFile(self)
-			if rerr != nil {
-				t.Fatalf("copy test binary: %v", rerr)
-			}
-			if werr := os.WriteFile(dst, data, 0o755); werr != nil {
-				t.Fatalf("write test binary helper: %v", werr)
-			}
+		if err := os.WriteFile(dst, selfBytes, 0o755); err != nil {
+			t.Fatalf("write test binary helper: %v", err)
 		}
 		return dir
 	}
