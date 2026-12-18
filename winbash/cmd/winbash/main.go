@@ -76,18 +76,19 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 // go test(除非 go build -cover + GOCOVERDIR 那一整套),收益不抵复杂度。它只剩一行。
 func run(args []string, stdout, stderr io.Writer) int {
 	var (
-		script   string
-		jsonOut  bool
-		serve    bool
-		stop     bool
-		status   bool
-		fresh    bool
-		detach   bool
-		wait     waitFlag
-		session  string
-		endpoint string
-		idle     time.Duration
-		timeout  time.Duration
+		script    string
+		jsonOut   bool
+		serve     bool
+		stop      bool
+		status    bool
+		fresh     bool
+		detach    bool
+		strictCwd bool
+		wait      waitFlag
+		session   string
+		endpoint  string
+		idle      time.Duration
+		timeout   time.Duration
 	)
 
 	fs := flag.NewFlagSet("winbash", flag.ContinueOnError)
@@ -113,6 +114,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&fresh, "fresh", false, "这条命令跑在一次性会话里:之前的变量/set -e/trap/cwd 影响不到它,它也不影响后面的命令")
 	fs.BoolVar(&fresh, "no-state", false, "同 --fresh")
 	fs.BoolVar(&detach, "detach", false, "把脚本交给一个脱离的 winbash 子进程执行,本进程立即返回;子进程输出写入日志文件,日志路径随 pid 一起打印。要求与 -c/--script 同用")
+	fs.BoolVar(&strictCwd, "strict-cwd", false, "严格工作目录模式:当前目录必须是可验证、可进入的绝对路径,否则不执行脚本")
 	fs.Var(&wait, "wait", "与 --detach 同用:父进程等脱离的子进程跑完,并回传子进程的真实退出码(不带时父进程立即返回 exit 0)")
 	fs.StringVar(&session, "session", os.Getenv("WINBASH_SESSION_NAME"),
 		"落到哪个会话:同名会话内串行且状态持久,不同名会话之间并行。默认从环境变量 WINBASH_SESSION_NAME 取,空 = 默认会话")
@@ -197,6 +199,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *jsonBatch && (serve || stop || status || detach || len(fs.Args()) > 0 ||
 		(!explicit["c"] && !explicit["script"]) || ((explicit["json"] || explicit["j"]) && !jsonOut)) {
 		fmt.Fprintln(stderr, "winbash: --json-batch 需要 -c/--script，不能与管理操作、--detach、位置参数或 --json=false 同用")
+		return 2
+	}
+	if strictCwd && (serve || stop || status) {
+		fmt.Fprintln(stderr, "winbash: --strict-cwd 只用于执行脚本,不能与 --serve/--stop/--status 同用")
+		return 2
+	}
+	if strictCwd && *jsonBatch {
+		fmt.Fprintln(stderr, "winbash: --strict-cwd 不能与 --json-batch 同用（json-batch 不切换目录）")
 		return 2
 	}
 
@@ -360,18 +370,34 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	cwd, cwdErr := os.Getwd()
+	if strictCwd {
+		if cwdErr != nil || cwd == "" {
+			fmt.Fprintln(stderr, "winbash: --strict-cwd 无法读取当前工作目录，脚本未执行:", cwdErr)
+			return 1
+		}
+		if !filepath.IsAbs(cwd) {
+			fmt.Fprintf(stderr, "winbash: --strict-cwd 需要绝对工作目录，得到 %q；脚本未执行\n", cwd)
+			return 1
+		}
+		info, statErr := os.Stat(cwd)
+		if statErr != nil || !info.IsDir() {
+			if statErr == nil {
+				statErr = fmt.Errorf("不是目录")
+			}
+			fmt.Fprintf(stderr, "winbash: --strict-cwd 无法验证当前工作目录 %s: %v；脚本未执行\n", cwd, statErr)
+			return 1
+		}
+	} else if cwdErr != nil {
+		cwd = ""
+	}
 	// --detach:把脚本交给一个**脱离的** winbash 子进程,本进程立即返回(2026-10-31
 	// 会话语义决议)。shell 层在执行前拒绝 `cmd &`,
 	// 真正要常驻的脚本用它:调用方拿到 pid 与日志路径,脚本活过本次调用。
 	// 空脚本已被上面拦住,不会出现「父进程报成功、子进程在日志里报用法错误」的错位。
 	if detach {
-		return detachRun(script, positional, explicit, jsonOut, fresh, sessionGiven,
+		return detachRun(script, positional, explicit, jsonOut, fresh, strictCwd, sessionGiven,
 			session, endpoint, timeout, idle, wait.value, stdout, stderr)
-	}
-
-	cwd, err := os.Getwd()
-	if err != nil {
-		cwd = ""
 	}
 
 	var opts []client.Option
@@ -383,6 +409,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if fresh {
 		opts = append(opts, client.Fresh())
+	}
+	if strictCwd {
+		opts = append(opts, client.StrictCwd())
 	}
 	// 会话名照传;空串也传(daemon 侧会当成默认会话,与引入 --session 之前等价)。
 	//
@@ -453,9 +482,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 // wait 为真(--detach --wait)时父进程改为等子进程跑完,并把子进程的退出码原样
 // 带出去:脚本非零退出、语法错、daemon 起不来都不再被父进程的 exit 0 吞掉。
 func detachRun(script string, positional []string, explicit map[string]bool,
-	jsonOut, fresh, sessionGiven bool, session, endpoint string,
+	jsonOut, fresh, strictCwd, sessionGiven bool, session, endpoint string,
 	timeout, idle time.Duration, wait bool, stdout, stderr io.Writer) int {
-	child := detachChildArgs(script, positional, explicit, jsonOut, fresh, sessionGiven,
+	child := detachChildArgs(script, positional, explicit, jsonOut, fresh, strictCwd, sessionGiven,
 		session, endpoint, timeout, idle)
 
 	exe, err := os.Executable()
@@ -546,7 +575,7 @@ func detachRun(script string, positional []string, explicit map[string]bool,
 }
 
 func detachChildArgs(script string, positional []string, explicit map[string]bool,
-	jsonOut, fresh, sessionGiven bool, session, endpoint string,
+	jsonOut, fresh, strictCwd, sessionGiven bool, session, endpoint string,
 	timeout, idle time.Duration) []string {
 	child := []string{"-c", script}
 	if jsonOut {
@@ -554,6 +583,9 @@ func detachChildArgs(script string, positional []string, explicit map[string]boo
 	}
 	if fresh {
 		child = append(child, "--fresh")
+	}
+	if strictCwd {
+		child = append(child, "--strict-cwd")
 	}
 	if sessionGiven {
 		child = append(child, "--session", session)

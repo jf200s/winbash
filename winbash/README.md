@@ -63,6 +63,7 @@ go build -o winbash.exe ./cmd/winbash
 | `--idle` | 空闲多久后 daemon 退出,默认 `30m`(`0` = 永不) |
 | `--timeout` | 单次请求超时,默认 `300s`（`0` = 不设限）。客户端从编码请求开始计时；daemon 从收齐请求帧开始计时，会话初始化、排队和执行共用一份预算，出队已超时的脚本不会启动。两端计时差包括编码和传输时间，客户端超时本身不保证脚本未执行。自动启动 daemon 的等待另计；嵌套执行也受超时约束。 |
 | `--fresh` / `--no-state` | 这条命令跑在**一次性会话**里:前面的变量 / `set -e` / `trap` / 函数影响不到它,它设的也不留给后面的命令。默认**不用**,会话照旧持久(见下文「会话级状态」) |
+| `--strict-cwd` | **严格工作目录模式**:当前目录必须是可验证、可实际进入的绝对路径（daemon 在执行前重新验证，包括排队期间目录被删除的情况），否则返回非零且**不执行脚本**。默认关闭以保持旧交互兼容（切目录失败仅提示、仍在原目录执行）。支持 `-c`/`--script`、`--batch` 与 `--detach`；不能与 `--serve`/`--stop`/`--status`、`--json-batch` 同用（`exit 2`） |
 | `--session <名>` | 这条命令落到哪个**会话**。同名会话内严格 FIFO 串行、状态(变量 / 函数 / `set -e` / `trap`)照旧跨命令持久;不同名会话之间**真并行**。默认值取自环境变量 `WINBASH_SESSION_NAME`(并行子代理就不必每条命令都写这个 flag),空 = **默认会话**,与引入本选项之前完全等价。与 `--fresh` 不能同用(`exit 2`),也不能与 `--serve`/`--stop`/`--status` 同用(`exit 2`)。会话名须为合法 UTF-8 且不含控制字符(换行/制表/ESC/NUL 等),否则 `exit 2`;空串为默认会话。**嵌套调用里静默不生效**,见下文 |
 | `--detach` | 把 `-c`/`--script` 的脚本交给一个**脱离的** winbash 子进程执行,本进程立即返回:拉起 DETACHED_PROCESS + 独立进程组的子进程(父进程不 wait,脚本活过本次调用),子进程的 stdout+stderr 全部落进日志文件 `%TEMP%\winbash-detach-*.log`,父进程打出一行结果(含 pid 与日志完整路径)后 `exit 0`。**必须与 `-c`/`--script` 同用**(`exit 2`;位置参数不算),也不能与 `--serve`/`--stop`/`--status` 同用(`exit 2`)。透传给子进程的是「执行脚本」这条路的**显式**参数:`--json`/`--fresh`/`--session`/`--endpoint`/`--timeout`/`--idle` 与 `-c` 后的位置参数;没显式给的用各自的默认(`--endpoint` 默认端口文件没问题 —— daemon 常驻 30 分钟,脱离进程来得及接上)。脚本跑成什么样(语法错、daemon 不在、退出码)只看日志,父进程一律报成功 —— **要父进程回传子进程的真实退出码就加 `--wait`**。拉起失败(exe 消失、临时目录不可写)才是父进程的错误。详见下文「后台任务:`cmd &` 与 `--detach`」 |
 | `--wait` | 与 `--detach` 同用:父进程**等**脱离的子进程跑完,并把子进程的**真实退出码**原样带出去(脚本 `exit 7` → 父进程 7;语法错 → 与直接跑同码)。`Wait()` 返回非 `ExitError` 的失败、或 `ExitCode()` 给出非正值时给确定的非零码 `1`,绝不退化成 0。**必须与 `--detach` 同用**(`exit 2` + 三行式指路),重复给也 `exit 2`。不转发给子进程 |
@@ -136,14 +137,14 @@ Microsoft Store / MSIX 版 pwsh）启动的子进程不继承 Job。即使引擎
 
 ## 升级与协议版本
 
-client 与 daemon 之间有协议版本(当前 **5**,见 `internal/ipc/ipc.go` 的 `ProtoVersion`)。
+client 与 daemon 之间有协议版本(当前 **6**,见 `internal/ipc/ipc.go` 的 `ProtoVersion`)。
 daemon 是**常驻**的(默认 30 分钟才退),且它由 client 用**同一个 exe 路径**拉起 —— 所以
 「你替换了 `winbash.exe`、而旧 daemon 还活着」是**正常状态**,不是意外。
 
 这种情况下新 client 连旧 daemon **会明确报错,不静默执行**:
 
 ```text
-winbash: client: daemon 没有协议版本(它是旧版),与本端(5)不兼容
+winbash: client: daemon 没有协议版本(它是旧版),与本端(6)不兼容
 怎么办: 运行 `winbash --stop` 停掉旧 daemon,下次调用会自动用新 exe 重建
 ```
 
@@ -158,6 +159,9 @@ winbash: client: daemon 没有协议版本(它是旧版),与本端(5)不兼容
 
 同一理由适用于 **5**:旧 daemon 不认识 `args` 字段,会当成没写 —— 于是 `winbash -c 'echo $0 $1' foo bar`
 里的 `foo bar` 被静默扔掉,而真 bash 把它们绑成 $0/$1。
+
+同一理由适用于 **6**:旧 daemon 不认识 `strict_cwd` 字段,会当成没写并在原目录执行 ——
+`--strict-cwd` 承诺目录不可验证时不运行脚本,静默降级到旧目录比直接报错更危险。
 
 处置只有一步:**`winbash --stop`**。`--stop` 与 `--status` **刻意不参与版本检查** ——
 否则「版本不匹配时先 `--stop`」这个推荐处置会被版本检查自己挡掉,陷入「要停它得先连上它」的死锁。
@@ -579,7 +583,7 @@ daemon 会删除端口文件并**拒绝启动**(`--serve` 退出码 1,错误里�
 
 | 现象 | 去哪看 |
 |---|---|
-| 替换过 `winbash.exe` 之后报「daemon 没有协议版本(它是旧版),与本端(5)不兼容」 | **「升级与协议版本」**:旧 daemon 还活着是正常状态,处置只有一步 `winbash --stop`;`--stop`/`--status` 刻意不参与版本检查,否则「要停它得先连上它」会死锁 |
+| 替换过 `winbash.exe` 之后报「daemon 没有协议版本(它是旧版),与本端(6)不兼容」 | **「升级与协议版本」**:旧 daemon 还活着是正常状态,处置只有一步 `winbash --stop`;`--stop`/`--status` 刻意不参与版本检查,否则「要停它得先连上它」会死锁 |
 | 设了 `WINBASH_SESSION_NAME` 之后 `--stop`/`--status`(或拉 daemon)出问题 | **「升级与协议版本」的「同类陷阱」**:它只给 `--session` 提供默认值,**不碰** `--serve`/`--stop`/`--status`/`--fresh`(按值判断导致连 daemon 都起不来的旧 bug 已修;但这个变量只影响「执行脚本」那条路) |
 | 嵌套调用(winbash 里再调 winbash)里写 `--session`,不报错但也没落到那个会话 | **「嵌套调用」**:嵌套走本进程一次性会话,`--session` 在那条路径上**静默不生效** —— 要分会话就在非嵌套的调用里指定;`--status`/`--stop` 在嵌套里则直接报错 |
 | 从 winbash 会话里跑 `smoke-gitbash.sh`,以 `2` 退出 | **「开发」**:smoke 刻意拒绝从 winbash 会话启动 —— 那 4 条 daemon 管理断言会齐刷刷假红;请从真 Git Bash 跑(`& 'C:\Program Files\Git\bin\bash.exe' ./smoke-gitbash.sh`) |

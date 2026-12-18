@@ -607,8 +607,8 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 
 	case ipc.OpJSONBatch:
 		// 与普通执行请求一样鉴权、验版本、进会话队列，不能借这里绕过 FIFO。
-		if len(req.Args) > 0 || req.Cwd != "" || (req.StdinMode != "" && req.StdinMode != ipc.StdinNone) {
-			_ = writeResponse(conn, ipc.Response{Exit: 2, Errors: []string{"daemon: --json-batch 不接受位置参数、切目录或 stdin"}})
+		if len(req.Args) > 0 || req.Cwd != "" || req.StrictCwd || (req.StdinMode != "" && req.StdinMode != ipc.StdinNone) {
+			_ = writeResponse(conn, ipc.Response{Exit: 2, Errors: []string{"daemon: --json-batch 不接受位置参数、切目录、--strict-cwd 或 stdin"}})
 			closeConnGracefully(conn)
 			return
 		}
@@ -978,7 +978,22 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 	// 仪式性的 cd 改写成"当前目录"。比较**只会判成不同、不会判错成相同**:
 	// 拿不准的形状(POSIX 形式、相对路径、短名与长名混写)归一化后必不相等,
 	// 一律照旧走完整 cd 路径 —— 这里只会少做、不会做错。
-	if req.Cwd != "" && !sameDir(req.Cwd, execSess.Dir()) {
+	if req.StrictCwd {
+		if req.Cwd == "" || !filepath.IsAbs(req.Cwd) {
+			fail(1, fmt.Sprintf("daemon: --strict-cwd 需要绝对工作目录 %q，脚本未执行", req.Cwd))
+			return
+		}
+		// 严格模式不信任字符串比较快路径：即使与上一次路径同名，也要重新验证
+		// 目录仍存在、可进入（排队期间目录可能被删除或替换）。ChangeDir 只做
+		// 文件系统访问检查与状态同步，不执行用户 cd 函数或 trap。
+		if err := execSess.ChangeDir(ctx, req.Cwd); err != nil {
+			fail(1, fmt.Sprintf("daemon: --strict-cwd 无法进入工作目录 %s: %v；脚本未执行", req.Cwd, err))
+			return
+		}
+		if expired() {
+			return
+		}
+	} else if req.Cwd != "" && !sameDir(req.Cwd, execSess.Dir()) {
 		// client 传来 cwd 时走 Runner.ChangeDir。不能再把请求拼成
 		// `cd <quoted>` 脚本:那会执行用户会话里的 cd 函数/别名并触发 EXIT
 		// trap,还可能被函数静默吞掉。失败**不致命**(继续在旧目录执行),但
@@ -1335,7 +1350,13 @@ func restrictEndpointFile(endpoint string) error {
 // 把不同的判成相同才会错,而两条不同的真实路径在这里不可能折算成同一个字符串
 // (Windows 同一目录下不允许只有大小写之差的两项)。
 func sameDir(a, b string) bool {
-	return strings.EqualFold(filepath.ToSlash(filepath.Clean(a)), filepath.ToSlash(filepath.Clean(b)))
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(ia, ib)
 }
 
 // removeIfOwned 只在端口文件里**还是自己的地址**时才删除它。

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,6 +101,9 @@ func Args(args ...string) Option { return func(r *ipc.Request) { r.Args = args }
 
 // ScriptBatch 顺序执行 Script 中的脚本数组，不能再把 stdin 转交给脚本。
 func ScriptBatch() Option { return func(r *ipc.Request) { r.Op = ipc.OpScriptBatch } }
+
+// StrictCwd 要求 daemon 验证当前目录绝对路径且进入成功后才执行脚本。
+func StrictCwd() Option { return func(r *ipc.Request) { r.StrictCwd = true } }
 
 // JSONBatch 让一批结构化查询共用一次请求和一个超时预算。它不消费标准输入，也不切目录。
 func JSONBatch() Option {
@@ -1161,6 +1165,21 @@ func runLocal(req ipc.Request, timeout time.Duration) (ipc.Response, error) {
 	sess := shell.NewSession()
 	defer sess.Close()
 
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	if req.StrictCwd {
+		if req.Cwd == "" || !filepath.IsAbs(req.Cwd) {
+			return ipc.Response{Exit: 1, Errors: []string{"client: --strict-cwd 需要绝对工作目录，脚本未执行"}}, nil
+		}
+		if err := sess.ChangeDir(ctx, req.Cwd); err != nil {
+			return ipc.Response{Exit: 1, Errors: []string{fmt.Sprintf("client: --strict-cwd 无法进入工作目录 %s: %v；脚本未执行", req.Cwd, err)}}, nil
+		}
+	}
+
 	// stdin 在嵌套里同样要接上。漏了它的话 `echo x | winbash -c "… | winbash -c cat'"`
 	// 会是「外层通、内层空」—— 半能用比完全不能用更费人。
 	//
@@ -1186,12 +1205,6 @@ func runLocal(req ipc.Request, timeout time.Duration) (ipc.Response, error) {
 	// timeout 在嵌套里也生效。原先这里写死 context.Background(),于是
 	// `winbash --timeout 1s -c 'sleep 5'` 在嵌套下会真的睡满 5 秒 ——
 	// README 说 --timeout 是"单次请求超时",嵌套里却静默失效。
-	ctx := context.Background()
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
 	var out string
 	var exit int
 	var errs []string

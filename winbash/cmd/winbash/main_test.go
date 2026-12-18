@@ -808,7 +808,7 @@ func TestFreshFalseExplicitBehavior(t *testing.T) {
 func TestDetachChildArgsPreserveNormalizedInvocation(t *testing.T) {
 	got := detachChildArgs("echo", []string{"-l", "a b"},
 		map[string]bool{"endpoint": true, "timeout": true, "idle": true},
-		true, false, true, "sess", "ep", time.Second, time.Minute)
+		true, false, false, true, "sess", "ep", time.Second, time.Minute)
 	want := []string{"-c", "echo", "--json", "--session", "sess", "--endpoint", "ep",
 		"--timeout", "1s", "--idle", "1m0s", "--", "-l", "a b"}
 	if !reflect.DeepEqual(got, want) {
@@ -817,10 +817,16 @@ func TestDetachChildArgsPreserveNormalizedInvocation(t *testing.T) {
 	if strings.Contains(fmt.Sprint(got), "--fresh") {
 		t.Fatalf("fresh=false must not pass --fresh: %q", got)
 	}
-	got = detachChildArgs("echo", []string{"-dash"}, map[string]bool{}, false, true, false,
+	got = detachChildArgs("echo", []string{"-dash"}, map[string]bool{}, false, true, true, false,
 		"", "ep", time.Second, time.Minute)
-	want = []string{"-c", "echo", "--fresh", "--", "-dash"}
+	want = []string{"-c", "echo", "--fresh", "--strict-cwd", "--", "-dash"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("fresh child args = %q, want %q", got, want)
+	}
+	if code, _, diag := runCLI(t, "--strict-cwd", "--status"); code != 2 || !strings.Contains(diag, "strict-cwd") {
+		t.Fatalf("--strict-cwd --status: exit=%d stderr=%q", code, diag)
+	}
+	if code, _, diag := runCLI(t, "--strict-cwd", "--json-batch", "-c", "sys os"); code != 2 || !strings.Contains(diag, "strict-cwd") {
+		t.Fatalf("--strict-cwd --json-batch: exit=%d stderr=%q", code, diag)
 	}
 }
