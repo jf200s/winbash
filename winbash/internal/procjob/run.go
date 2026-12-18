@@ -157,6 +157,13 @@ func waitOutputsAfterCancel(outputs []*managedOutput) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- waitOutputs(outputs) }()
+	return waitOutputsAfterCancelDone(outputs, done)
+}
+
+// waitOutputsAfterCancelDone waits for the single existing output waiter.
+// Starting a second waiter on the same managedOutput.done channel loses a
+// notification to the abandoned goroutine and hangs cancellation forever.
+func waitOutputsAfterCancelDone(outputs []*managedOutput, done <-chan error) error {
 	timer := time.NewTimer(outputDrainBudget)
 	defer timer.Stop()
 	select {
@@ -271,7 +278,7 @@ func run(ctx context.Context, cmd *exec.Cmd, create func() (processJob, error)) 
 			return waitErr, cleanupErr
 		case <-ctx.Done():
 			cleanupErr := <-done
-			drainErr := waitOutputsAfterCancel(outputs)
+			drainErr := waitOutputsAfterCancelDone(outputs, outDone)
 			ret := ctx.Err()
 			if waitErr != nil {
 				ret = errors.Join(ret, waitErr)

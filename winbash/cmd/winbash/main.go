@@ -175,13 +175,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	// --fresh 与 --no-state 是同一个变量的两个名字,任一出现都算显式。
-	freshGiven := explicit["fresh"] || explicit["no-state"]
+	// --fresh 与 --no-state 是同一个变量的两个别名，行为只用解析后的值 fresh 判定：
+	// `--fresh=false` 表示明确不启用一次性会话，不是「显式给了 --fresh」；
+	// 冲突校验与执行路径都按这个实际值走。
 	sessionGiven := explicit["session"]
 
 	// --fresh 只对「执行脚本」这条路有意义。和 --serve/--stop/--status 一起给时
 	// 报用法错误,而不是默默忽略 —— 静默忽略会让人以为隔离生效了。
-	if freshGiven && (serve || stop || status) {
+	if fresh && (serve || stop || status) {
 		fmt.Fprintln(stderr, "winbash: --fresh / --no-state 只用于执行脚本,不能与 --serve/--stop/--status 同用")
 		return 2
 	}
@@ -238,7 +239,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// 注意判的是**显式**的 --session:环境变量给的那个默认会话名与 --fresh 不冲突 ——
 	// `--fresh` 已经把"不要持久会话"说清楚了,这时忽略环境变量的会话名不叫静默
 	// (它本来就是个默认值,不是使用者此刻的意图)。
-	if freshGiven && sessionGiven {
+	if fresh && sessionGiven {
 		fmt.Fprintln(stderr, "winbash: --fresh / --no-state 与 --session 不能同用:前者是一次性会话,后者是具名长期会话")
 		return 2
 	}
@@ -320,7 +321,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	// 会话名会回显到 --status / 错误消息:拒绝控制字符与非法 UTF-8，避免输出歧义或
 	// 终端控制序列注入。仅校验实际会传给 daemon 的会话名（--fresh 时忽略会话名）。
-	if !freshGiven {
+	if !fresh {
 		if err := ipc.ValidateSessionName(session); err != nil {
 			fmt.Fprintln(stderr, "winbash:", err)
 			return 2
@@ -328,10 +329,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// 位置参数的两种去向:
-	//   - 没有 -c:整体拼成脚本(README 承诺的 `winbash ls -l` 写法),沿用原行为;
-	//   - 有 -c:按真 bash 语义绑成 $0/$1…(`bash -c 'script' name arg1` 把 name 绑成
-	//     $0、arg1 绑成 $1)。修之前它们在这里被静默扔掉 —— 违反「不静默做错事」。
-	// 注意 `-c ''` 这类空脚本仍走拼接分支:那是从前的行为,不趁机改语义。
+	//   - 没有 -c/--script:整体拼成脚本(README 承诺的 `winbash ls -l` 写法),沿用原行为;
+	//   - 有 -c/--script:按真 bash 语义绑成 $0/$1…(`bash -c 'script' name arg1` 把 name 绑成
+	//     $0、arg1 绑成 $1)。显式给的脚本即使为空也不再被位置参数顶替：空脚本是用法错误，
+	//     位置参数不会被当作第二份脚本执行。
+	scriptFlagGiven := explicit["c"] || explicit["script"]
 	positional := fs.Args()
 	if *batch {
 		if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
@@ -349,7 +351,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	if script == "" {
+	if !scriptFlagGiven && script == "" {
 		script = strings.Join(positional, " ")
 		positional = nil
 	}
@@ -363,7 +365,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// 真正要常驻的脚本用它:调用方拿到 pid 与日志路径,脚本活过本次调用。
 	// 空脚本已被上面拦住,不会出现「父进程报成功、子进程在日志里报用法错误」的错位。
 	if detach {
-		return detachRun(script, positional, explicit, jsonOut, freshGiven, sessionGiven,
+		return detachRun(script, positional, explicit, jsonOut, fresh, sessionGiven,
 			session, endpoint, timeout, idle, wait.value, stdout, stderr)
 	}
 
@@ -387,7 +389,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// 但 --fresh 时不传:它要的是**一次性会话**,而 session 此刻的值只可能来自
 	// 环境变量的默认值(显式组合已被上面拦成用法错误)。把环境变量的会话名带过去
 	// 是没意义的噪音 —— daemon 侧本来也会因为 fresh 而忽略它。
-	if !freshGiven {
+	if !fresh {
 		opts = append(opts, client.Session(session))
 	}
 	// -c 后面的位置参数按参数传(不拼进脚本文本):引号与空格要原样活到 $0/$1。
@@ -451,29 +453,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 // wait 为真(--detach --wait)时父进程改为等子进程跑完,并把子进程的退出码原样
 // 带出去:脚本非零退出、语法错、daemon 起不来都不再被父进程的 exit 0 吞掉。
 func detachRun(script string, positional []string, explicit map[string]bool,
-	jsonOut, freshGiven, sessionGiven bool, session, endpoint string,
+	jsonOut, fresh, sessionGiven bool, session, endpoint string,
 	timeout, idle time.Duration, wait bool, stdout, stderr io.Writer) int {
-	child := []string{"-c", script}
-	if jsonOut {
-		child = append(child, "--json")
-	}
-	if freshGiven {
-		child = append(child, "--fresh")
-	}
-	if sessionGiven {
-		child = append(child, "--session", session)
-	}
-	if explicit["endpoint"] {
-		child = append(child, "--endpoint", endpoint)
-	}
-	if explicit["timeout"] {
-		child = append(child, "--timeout", timeout.String())
-	}
-	if explicit["idle"] {
-		child = append(child, "--idle", idle.String())
-	}
-	// --wait 绝不进 child:它是父进程自己的开关,子进程不认识它(会 exit 2)。
-	child = append(child, positional...)
+	child := detachChildArgs(script, positional, explicit, jsonOut, fresh, sessionGiven,
+		session, endpoint, timeout, idle)
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -560,6 +543,37 @@ func detachRun(script string, positional []string, explicit map[string]bool,
 		}
 	}
 	return code
+}
+
+func detachChildArgs(script string, positional []string, explicit map[string]bool,
+	jsonOut, fresh, sessionGiven bool, session, endpoint string,
+	timeout, idle time.Duration) []string {
+	child := []string{"-c", script}
+	if jsonOut {
+		child = append(child, "--json")
+	}
+	if fresh {
+		child = append(child, "--fresh")
+	}
+	if sessionGiven {
+		child = append(child, "--session", session)
+	}
+	if explicit["endpoint"] {
+		child = append(child, "--endpoint", endpoint)
+	}
+	if explicit["timeout"] {
+		child = append(child, "--timeout", timeout.String())
+	}
+	if explicit["idle"] {
+		child = append(child, "--idle", idle.String())
+	}
+	// 恢复 `--` 终止符：否则以横杠开头的位置参数在子进程里会被再次当成开关。
+	// --wait 绝不进 child:它是父进程自己的开关,子进程不认识它(会 exit 2)。
+	if len(positional) > 0 {
+		child = append(child, "--")
+		child = append(child, positional...)
+	}
+	return child
 }
 
 func writeOutput(w io.Writer, label string, p []byte, stderr io.Writer) error {
