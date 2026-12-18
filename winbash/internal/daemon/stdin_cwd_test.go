@@ -3,7 +3,7 @@
 // 为什么单独一个文件:它们与 guard_test.go 的"攻击者视角"不同 —— 这里测的是**合法
 // client 的主路径**。补之前 daemon 包对这两条路径的覆盖率是 **0%**:
 //   - startStdinStream()   0.0%
-//   - shellQuote()         0.0%(唯一调用点就是 cwd 那条)
+//   - cwd 切换请求路径     0.0%
 // 也就是说 stdin 转发与 cwd 切换在 daemon 层**没有任何回归保护** —— 改坏了不会变红。
 // 它们平时被 cmd/winbash 的 e2e 间接带到,但 e2e 慢、且失败时指不出是 daemon 哪一段坏的。
 
@@ -11,7 +11,9 @@ package daemon
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -481,5 +483,53 @@ func TestCwdSkipIsNoopAndStillSwitchesBack(t *testing.T) {
 			t.Fatalf("第 %d 条请求 pwd=%q,期望尾段 %q —— cwd 没有生效(或跳过不是无操作)",
 				i+1, got, st.wantBase)
 		}
+	}
+}
+
+func TestRequestCwdDoesNotRunUserCdFunctionOrExtraTrap(t *testing.T) {
+	ep := startDaemon(t, DefaultReadTimeout)
+	_, token := readEndpointFile(t, ep)
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	marker := filepath.ToSlash(filepath.Join(t.TempDir(), "marker.log"))
+
+	setup := fmt.Sprintf(
+		`cd() { echo cd-fn >> '%[1]s'; return 0; }; trap 'echo exit-trap >> "%[1]s"' EXIT; pwd`,
+		marker)
+	resp1, err := rawRequest(t, ep, ipc.Request{
+		Proto:  ipc.ProtoVersion,
+		Token:  token,
+		Script: setup,
+		Cwd:    dirA,
+	})
+	if err != nil || !resp1.OK {
+		t.Fatalf("setup request failed: err=%v resp=%+v", err, resp1)
+	}
+	_ = os.Remove(marker)
+
+	resp2, err := rawRequest(t, ep, ipc.Request{
+		Proto:  ipc.ProtoVersion,
+		Token:  token,
+		Script: "pwd",
+		Cwd:    dirB,
+	})
+	if err != nil || !resp2.OK {
+		t.Fatalf("cwd switch request failed: err=%v resp=%+v", err, resp2)
+	}
+	got := strings.ToLower(filepath.ToSlash(strings.TrimSpace(string(resp2.Out))))
+	if !strings.HasSuffix(got, strings.ToLower(filepath.Base(filepath.ToSlash(dirB)))) {
+		t.Fatalf("pwd = %q, want suffix %q; user cd function may have swallowed the switch",
+			got, filepath.Base(dirB))
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("expected the real script Run to trigger the existing EXIT trap once: %v", err)
+	}
+	text := string(data)
+	if strings.Contains(text, "cd-fn") {
+		t.Fatalf("internal cwd switch executed the user's cd function: %q", text)
+	}
+	if n := strings.Count(text, "exit-trap"); n != 1 {
+		t.Fatalf("EXIT trap ran %d times, want 1 (no extra internal shell Run): %q", n, text)
 	}
 }
