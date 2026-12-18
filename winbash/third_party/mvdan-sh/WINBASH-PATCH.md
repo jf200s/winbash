@@ -1,6 +1,7 @@
 # winbash 对 mvdan/sh 的本地补丁
 
 **来源**：`mvdan.cc/sh/v3 v3.14.1`（未经修改的上游源码，复制自 Go module cache）
+**机器可读清单**：`WINBASH-PATCHES.json` 固定上游模块版本与 `go.sum` 的 zip/go.mod 哈希、九类补丁的 id/名称/文件/差分测试，以及 84 个 vendored 文件的 SHA-256 和整树摘要。`go test ./internal/shell -run '^TestVendoredMVdanManifest$'` 会逐项核对；改一行 vendored 内容而未更新清单即失败。
 **为何进库**：`go.mod` 里有一条 `replace mvdan.cc/sh/v3 => ./third_party/mvdan-sh`。
 **补丁范围**：**九类改动** —— ① 两个内建选项（`interp/builtin.go`，外加 `interp/runner.go` 一处调用点，见 §1/§2）；② 一处错误分类修正（`interp/runner.go`，见 §3）；③ `cd` 与 `>&`/`<&` 的措辞对齐（`interp/builtin.go` + `interp/runner.go`，见 §4）；④ `>&-` 的写错误记账（`interp/runner.go` + `interp/builtin.go` + `interp/api.go`，见 §4 末）；⑤ fd 表（新增 `interp/fdtable.go` 整文件 + `interp/runner.go`/`interp/api.go`，见 §5）；⑥ 只读状态摘要（新增 `interp/runner_state.go`，见 §6）；⑦ 关联数组长度（`expand/param.go`，见 §7）；⑧ 内部目录同步 API（`interp/api.go`，见 §8）；⑨ 只读函数查询（`interp/handler.go` 的 `HandlerContext.HasFunction`，见 §9）。正文按 §1–§9 **九节**归档（③④ 同在 §4，因为 `runner.go`/`fdtable.go` 里的注释都写「见 §4」）。**量级是数百行**，不是“约 85 行”—— 仅 `interp/fdtable.go` 一个文件就是数百行；这里刻意不写精确行数，免得又过时。
 
@@ -321,7 +322,11 @@ fd 表修掉。§5 的 fd 表行为在 `internal/shell/fdtable_test.go` 里与�
    `grep -n 'func (r \*Runner) ChangeDir' third_party/mvdan-sh/interp/api.go`（§8 的内部目录同步 API）、
    `grep -n 'func (hc HandlerContext) HasFunction' third_party/mvdan-sh/interp/handler.go`（§9 的只读函数查询）；
 3. 如果上游已实现且行为一致，**删掉本补丁与 `replace` 行**，回到正常依赖；
-4. 跑 `go test ./... -count=1` 与 `smoke-gitbash.sh`，两者都必须绿。
+4. 按实际差异更新 `WINBASH-PATCHES.json` 的 `upstream` 与 `patches`（版本、`go.sum` 哈希、文件/差分测试归类），
+   再运行 `go test ./internal/shell -run '^TestVendoredMVdanManifest$' -update-mvdan-manifest` 重算逐文件与整树哈希，
+   并核对生成的 diff 只含预期更新；
+5. 跑 `go test ./internal/shell -run '^TestVendoredMVdanManifest$'`（不带更新旗标）、`go test ./... -count=1`
+   与 `smoke-gitbash.sh`，全部必须绿。清单校验也纳入普通 `go test ./...`，CI 改一行未登记即失败。
 
 **注意 §4/§5 会打破上游自己的测试**：`interp/interp_test.go` 里 13 处期望值断言的正是被改掉的
 旧措辞（§4），另有 1 处 `echo foo 5>a` 断言 `unsupported redirect fd: 5`（§5，已改成真 bash
