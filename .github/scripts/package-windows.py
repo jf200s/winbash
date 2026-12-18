@@ -5,7 +5,20 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+
+# 固定条目时间与主机平台元数据：同一份输入和同一 Python/zlib 工具链
+# 无论在哪台主机、何时打包都应生成相同 ZIP 字节（可复现构建）。
+FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+
+
+def add_member(zf, name, data):
+    info = ZipInfo(name, date_time=FIXED_ZIP_TIME)
+    info.compress_type = ZIP_DEFLATED
+    info.create_system = 3  # Unix，避免 Windows/Linux 主机写出的头不同
+    info.external_attr = 0o100644 << 16
+    zf.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=9)
 
 
 def go(*args):
@@ -38,16 +51,21 @@ def package():
             raise SystemExit(f"找不到依赖目录: {name}")
         files[f"licenses/{name}/LICENSE"] = Path(directory) / "LICENSE"
 
+    payloads = {name: source.read_bytes() for name, source in files.items()}
+    payloads["VERSION.txt"] = f"{revision}\n{info['GoVersion']}\nwindows/amd64\n".encode("utf-8")
+
     out = Path(os.environ["RUNNER_TEMP"]) / "winbash-package"
     out.mkdir()  # 不复用旧目录，避免上传另一次构建的残留。
     archive = out / f"winbash-windows-amd64-{revision[:12]}.zip"
+    names = sorted(payloads)
     with ZipFile(archive, "x", ZIP_DEFLATED) as package_zip:
-        for name, source in files.items():
-            package_zip.write(source, name)
-        package_zip.writestr("VERSION.txt", f"{revision}\n{info['GoVersion']}\nwindows/amd64\n")
+        for name in names:
+            add_member(package_zip, name, payloads[name])
 
     with ZipFile(archive) as package_zip:
-        if package_zip.testzip() or package_zip.read("winbash.exe") != files["winbash.exe"].read_bytes():
+        if (package_zip.testzip()
+                or package_zip.namelist() != names
+                or package_zip.read("winbash.exe") != payloads["winbash.exe"]):
             raise SystemExit("压缩包校验失败")
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     line = f"{checksum}  {archive.name}\n"
