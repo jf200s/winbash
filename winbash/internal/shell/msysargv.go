@@ -20,6 +20,7 @@ package shell
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -29,16 +30,16 @@ import (
 //
 // 实测出来的 build_argv 规则(16 个用例字符级还原,见 msysargv_test.go):
 //
-//	1. ' 与 " 都是引号符;引号内的**另一种**引号是字面字符
-//	2. \ 在引号内外**都不做转义**,永远按字面收 —— 所以 bash 那套 'a'\''b'
-//	   拆分技巧在这里完全无效(build_argv 不认转义序列)
-//	3. 相邻的引号段会**拼接**成同一个 argv 元素:'a'"b" 得到 ab
+//  1. ' 与 " 都是引号符;引号内的**另一种**引号是字面字符
+//  2. \ 在引号内外**都不做转义**,永远按字面收 —— 所以 bash 那套 'a'\”b'
+//     拆分技巧在这里完全无效(build_argv 不认转义序列)
+//  3. 相邻的引号段会**拼接**成同一个 argv 元素:'a'"b" 得到 ab
 //
 // 由 1 与 3 得出唯一完备的编码:按字符选引号 —— 含 ' 的段用 " 包,其余段用 '
 // 包,逐段拼接。每个字符只可能落进其中一种段,所以任意字节串都能表达,不需要
 // 任何转义,也就绕开了规则 2 那个「没有转义」的死角。
 //
-// 空串编为 '':bash 里 `cmd ''` 就是一个空参数,build_argv 同样会还原成空串。
+// 空串编为 ”:bash 里 `cmd ”` 就是一个空参数,build_argv 同样会还原成空串。
 func quoteMSYSArg(s string) string {
 	if s == "" {
 		return "''"
@@ -73,12 +74,13 @@ func quoteMSYSArg(s string) string {
 	return b.String()
 }
 
-// msysBinaryCache 缓存 isMSYSBinary 的判定:判定要读可执行文件的头部,
-// 不能进热路径。键是绝对路径,值是 bool。
-//
-// 不做过期:同一个进程生命周期内一个可执行文件被原地替换的概率极低,而真发生了
-// 也只是这一层判定沿用旧结论,不影响已经跑起来的程序。
-var msysBinaryCache sync.Map // string -> bool
+// msysBinaryCache 缓存 isMSYSBinary 的判定，并随文件身份/大小/mtime 变化失效。
+type msysCacheEntry struct {
+	info   os.FileInfo
+	result bool
+}
+
+var msysBinaryCache sync.Map // string -> msysCacheEntry
 
 // msysRuntimeDLLs 是各代 MSYS/Cygwin runtime 的 DLL 名。命中任意一个就说明
 // 这个 exe 的 argv 由 build_argv 解析。
@@ -104,21 +106,32 @@ var msysRuntimeDLLs = []string{"msys-2.0.dll", "msys-1.0.dll", "cygwin1.dll"}
 // 读不出来(非 PE 文件、权限不足)按 false 处理 —— 保持现状,即沿用 Go 默认编码。
 // 宁可没修好也不要乱改:原生目标的参数若被我们套上 MSYS 引号,node、git 收到的
 // 就是带引号的字面串,那是更坏的破坏。
+//
+// 只按需有界读取 PE 头、段表、导入描述符与 DLL 名，不把整个可执行文件读入内存；
+// 缓存按文件身份、大小与 mtime 判定是否仍可复用。
 func isMSYSBinary(abs string) bool {
-	if v, ok := msysBinaryCache.Load(abs); ok {
-		return v.(bool)
+	info, err := os.Stat(abs)
+	if err != nil || info.IsDir() {
+		return false
 	}
-	v := importsMSYSRuntime(abs)
-	msysBinaryCache.Store(abs, v)
+	if raw, ok := msysBinaryCache.Load(abs); ok {
+		e := raw.(msysCacheEntry)
+		if e.info != nil && e.info.Size() == info.Size() && e.info.ModTime().Equal(info.ModTime()) && os.SameFile(e.info, info) {
+			return e.result
+		}
+	}
+	v := importsMSYSRuntime(abs, info.Size())
+	msysBinaryCache.Store(abs, msysCacheEntry{info: info, result: v})
 	return v
 }
 
-func importsMSYSRuntime(abs string) bool {
-	data, err := os.ReadFile(abs)
+func importsMSYSRuntime(abs string, size int64) bool {
+	f, err := os.Open(abs)
 	if err != nil {
 		return false
 	}
-	for _, dll := range importedDLLs(data) {
+	defer f.Close()
+	for _, dll := range importedDLLsFrom(f, size) {
 		for _, want := range msysRuntimeDLLs {
 			if strings.EqualFold(dll, want) {
 				return true
@@ -128,96 +141,136 @@ func importsMSYSRuntime(abs string) bool {
 	return false
 }
 
-// importedDLLs 按 PE 规范走 DataDirectory[1](导入表)读出所有被导入的 DLL 名。
+// importedDLLs 保留字节切片入口，供内存中的 PE 测试/调用使用。
+func importedDLLs(data []byte) []string {
+	return importedDLLsFrom(bytes.NewReader(data), int64(len(data)))
+}
+
+// importedDLLsFrom 按 PE 规范走 DataDirectory[1](导入表)读出所有被导入的 DLL 名。
 //
 // 不依赖段名(那正是 debug/pe 失败的坑),只按 RVA 找数据 —— 导入表在 .idata、
-// .rdata 还是别的段里都能读到。不是合法 PE 就返回 nil。
-func importedDLLs(data []byte) []string {
+// .rdata 还是别的段里都能读到。不是合法 PE 就返回 nil。所有读取有界：头部与
+// 段表固定上限，导入描述符最多 maxImportDescriptors 个，DLL 名最多
+// maxDLLNameBytes 字节，不随文件体积增长。
+func importedDLLsFrom(r io.ReaderAt, size int64) []string {
 	const (
 		pe32Magic     = 0x10b
 		pe32PlusMagic = 0x20b
 		sizeOfSection = 40
+		maxSections   = 256
+		maxImports    = 256
+		maxDLLName    = 512
 	)
-	u16 := func(off int) uint32 {
-		if off+2 > len(data) {
-			return 0
-		}
-		return uint32(binary.LittleEndian.Uint16(data[off:]))
+	if r == nil || size < 0x40 {
+		return nil
 	}
-	u32 := func(off int) uint32 {
-		if off+4 > len(data) {
-			return 0
+	readAt := func(off int64, n int) ([]byte, bool) {
+		if off < 0 || n < 0 || off > size || int64(n) > size-off {
+			return nil, false
 		}
-		return binary.LittleEndian.Uint32(data[off:])
+		buf := make([]byte, n)
+		if got, err := r.ReadAt(buf, off); got != n || (err != nil && int64(got) != size-off) {
+			return nil, false
+		}
+		return buf, true
 	}
 
-	if len(data) < 0x40 || data[0] != 'M' || data[1] != 'Z' {
+	dos, ok := readAt(0, 0x40)
+	if !ok || dos[0] != 'M' || dos[1] != 'Z' {
 		return nil
 	}
-	peOff := int(u32(0x3c))
-	if peOff+24 > len(data) || !bytes.Equal(data[peOff:peOff+4], []byte("PE\x00\x00")) {
+	peOff := int64(binary.LittleEndian.Uint32(dos[0x3c:]))
+	if peOff < 0 || peOff > size-4 {
 		return nil
 	}
-	coff := peOff + 4
-	numSections := int(u16(coff + 2))
-	optSize := int(u16(coff + 16))
-	opt := coff + 20
-	if optSize < 2 || opt+optSize > len(data) {
+	peSig, ok := readAt(peOff, 4)
+	if !ok || !bytes.Equal(peSig, []byte("PE\x00\x00")) {
 		return nil
 	}
-
-	// 可选头里 DataDirectory 的偏移随 PE32 / PE32+ 不同。
-	var dd int
-	switch u16(opt) {
+	coff, ok := readAt(peOff+4, 20)
+	if !ok {
+		return nil
+	}
+	numSections := int(binary.LittleEndian.Uint16(coff[2:]))
+	optSize := int64(binary.LittleEndian.Uint16(coff[16:]))
+	if numSections <= 0 || numSections > maxSections || optSize < 2 {
+		return nil
+	}
+	optOff := peOff + 24
+	magicBuf, ok := readAt(optOff, 2)
+	if !ok {
+		return nil
+	}
+	magic := binary.LittleEndian.Uint16(magicBuf)
+	var needed = int64(0)
+	var importDirOff = 0
+	switch magic {
 	case pe32Magic:
-		dd = opt + 96
+		needed, importDirOff = 112, 104
 	case pe32PlusMagic:
-		dd = opt + 112
+		needed, importDirOff = 128, 120
 	default:
 		return nil
 	}
-	if dd+16 > opt+optSize {
+	if optSize < needed {
 		return nil
 	}
-	// DataDirectory[1] = 导入表(RVA, Size)。
-	importRVA := u32(dd + 8)
+	opt, ok := readAt(optOff, int(needed))
+	if !ok {
+		return nil
+	}
+	importRVA := binary.LittleEndian.Uint32(opt[importDirOff:])
 	if importRVA == 0 {
 		return nil
 	}
 
-	// RVA → 文件偏移:靠段表把虚拟地址映射回文件里。
-	rvaToOffset := func(rva uint32) (int, bool) {
-		sections := opt + optSize
-		for i := 0; i < numSections; i++ {
-			sh := sections + i*sizeOfSection
-			if sh+sizeOfSection > len(data) {
-				return 0, false
+	secBytes, ok := readAt(optOff+optSize, numSections*sizeOfSection)
+	if !ok {
+		return nil
+	}
+	type section struct {
+		va, size, rawPtr uint32
+	}
+	sections := make([]section, numSections)
+	for i := range sections {
+		sh := secBytes[i*sizeOfSection:]
+		sections[i] = section{
+			va:     binary.LittleEndian.Uint32(sh[12:]),
+			size:   binary.LittleEndian.Uint32(sh[16:]),
+			rawPtr: binary.LittleEndian.Uint32(sh[20:]),
+		}
+	}
+	rvaToOffset := func(rva uint32) (int64, bool) {
+		for _, s := range sections {
+			if s.size == 0 || uint64(rva) < uint64(s.va) || uint64(rva) >= uint64(s.va)+uint64(s.size) {
+				continue
 			}
-			va := u32(sh + 12)
-			rawSize := u32(sh + 16)
-			rawPtr := u32(sh + 20)
-			if rva >= va && rva < va+rawSize {
-				off := int(rva-va) + int(rawPtr)
-				if off >= 0 && off < len(data) {
-					return off, true
-				}
+			off := int64(rva-s.va) + int64(s.rawPtr)
+			if off >= 0 && off < size {
+				return off, true
 			}
 		}
 		return 0, false
 	}
 
-	// 导入目录是一串 20 字节的描述符,以全零项收尾;每项的 +12 是 DLL 名 RVA。
 	impOff, ok := rvaToOffset(importRVA)
 	if !ok {
 		return nil
 	}
 	var out []string
-	for i := 0; ; i++ {
-		d := impOff + i*20
-		if d+20 > len(data) {
+	var desc [20]byte
+	for i := 0; i < maxImports; i++ {
+		dOff := impOff + int64(i*20)
+		if dOff < 0 || dOff > size-20 {
 			break
 		}
-		nameRVA := u32(d + 12)
+		if got, err := r.ReadAt(desc[:], dOff); got != 20 || (err != nil && got != 20) {
+			break
+		}
+		if desc == ([20]byte{}) {
+			break
+		}
+		nameRVA := binary.LittleEndian.Uint32(desc[12:])
 		if nameRVA == 0 {
 			break
 		}
@@ -225,14 +278,27 @@ func importedDLLs(data []byte) []string {
 		if !ok {
 			break
 		}
-		end := nameOff
-		for end < len(data) && data[end] != 0 {
-			end++
-		}
-		out = append(out, string(data[nameOff:end]))
-		if len(out) >= 256 { // 防御:损坏的映像不该让我们无限往下走
+		rem := size - nameOff
+		if rem <= 0 {
 			break
 		}
+		n := maxDLLName
+		if rem < int64(n) {
+			n = int(rem)
+		}
+		buf := make([]byte, n)
+		got, err := r.ReadAt(buf, nameOff)
+		if got <= 0 {
+			break
+		}
+		if err != nil && got < n {
+			// 读到文件尾的部分字节仍是有效候选，下面按实际读到的长度截取。
+		}
+		buf = buf[:got]
+		if z := bytes.IndexByte(buf, 0); z >= 0 {
+			buf = buf[:z]
+		}
+		out = append(out, string(buf))
 	}
 	return out
 }
