@@ -187,6 +187,12 @@ Microsoft Store / MSIX 版 pwsh）启动的子进程不继承 Job。即使引擎
 未被回收的后代仍可能持有管道。此机制不负责 daemon 崩溃或已正常结束的请求遗留的后代，
 也不改变 `--detach` 启动器的行为。
 
+验收（#53）：`internal/procjob` 用受控子进程直接检查 `IsProcessInJob`，强验当前 Job 的继承与终止，
+并确认 Job 外的旧进程不会被误杀；`internal/pwsh` 的真实引擎用例按安装渠道分别断言 MSI 子进程继承
+Job、MSIX/Store 子进程不继承，同时保留首帧旧子进程。测试日志用
+`job-acceptance: host=... channel=... pwsh=... available=... inherited=... old-request-child-preserved=... descendant-survived-cancel=... degradation=...`
+记录宿主、可用性与退化原因（MSIX 宿主限制或宿主拒绝分配 Job）；实现与测试都不扫描 PID 或强杀未确认属于当前 Job 的进程。
+
 ## 升级与协议版本
 
 client 与 daemon 之间有协议版本(当前 **6**,见 `internal/ipc/ipc.go` 的 `ProtoVersion`)。
