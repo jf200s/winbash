@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"unicode"
+	"unicode/utf8"
 )
 
 // maxMessageBytes 是单帧 payload 的上限。超出视为协议损坏,而非合法请求。
@@ -57,6 +59,21 @@ var ErrPayloadTooLarge = errors.New("ipc: payload too large")
 //
 // 改动协议时把它 +1,并在两端的检查处同步更新说明。
 const ProtoVersion = 5
+
+// ValidateSessionName 拒绝会让状态/错误输出产生歧义或注入终端控制序列的会话名。
+// 空串是默认会话，合法；校验放在 ipc 使 CLI、client 与 daemon 共用同一规则，
+// daemon 不因调用方声称已校验而跳过自己的检查。
+func ValidateSessionName(name string) error {
+	if !utf8.ValidString(name) {
+		return errors.New("会话名必须是合法 UTF-8")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("会话名不能包含控制字符 U+%04X", r)
+		}
+	}
+	return nil
+}
 
 // StdinMode 的取值:一次请求的 stdin 走什么形态。
 const (

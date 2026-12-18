@@ -21,6 +21,7 @@ import (
 
 	"winbash/internal/client"
 	"winbash/internal/daemon"
+	"winbash/internal/ipc"
 	"winbash/internal/scriptbatch"
 )
 
@@ -162,6 +163,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		delete(explicit, "endpoint")
 		if len(explicit) != 0 || fs.NArg() != 0 {
 			fmt.Fprintln(stderr, "winbash: --forget-session <名> 只能与 --endpoint 同用,不能同时执行脚本或其他管理动作")
+			return 2
+		}
+		if err := ipc.ValidateSessionName(forget); err != nil {
+			fmt.Fprintln(stderr, "winbash:", err)
 			return 2
 		}
 		if err := client.ForgetSession(endpoint, forget); err != nil {
@@ -309,6 +314,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprint(stdout, out)
 		return 0
+	}
+
+	// 会话名会回显到 --status / 错误消息:拒绝控制字符与非法 UTF-8，避免输出歧义或
+	// 终端控制序列注入。仅校验实际会传给 daemon 的会话名（--fresh 时忽略会话名）。
+	if !freshGiven {
+		if err := ipc.ValidateSessionName(session); err != nil {
+			fmt.Fprintln(stderr, "winbash:", err)
+			return 2
+		}
 	}
 
 	// 位置参数的两种去向:
