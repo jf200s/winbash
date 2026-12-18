@@ -83,6 +83,11 @@ func TestBashSemanticsMatchRealBash(t *testing.T) {
 		{`echo {1..3}`, "1 2 3"},                         // 花括号展开
 		{`n=v; v=hi; echo ${!n}`, "hi"},                  // 间接引用
 		{`declare -A m; m[k]=v; echo ${m[k]}`, "v"},      // 关联数组
+		{`declare -A m; echo "${#m[@]}"`, "0"},           // 空关联数组长度
+		{`declare -A m; m[a]=1; m[b]=2; m[c]=3; echo "${#m[@]} ${#m[*]}"`, "3 3"},
+		{`declare -A m; m[a]=1; m[b]=2; unset 'm[a]'; echo "${#m[@]}"`, "1"},
+		{`declare -A m=([a]="" [b]=x); echo "${#m[@]}"`, "2"},
+		{`a=(x y); s=abcd; echo "${#a[@]} ${#a[*]} ${#s}"`, "2 2 4"},
 	}
 	for _, c := range cases {
 		s := NewSession()
