@@ -243,6 +243,115 @@ func TestSyncSearchPathOnlyRebuildsOnRealChange(t *testing.T) {
 	}
 }
 
+// 每个 handler 必须持有它观察到的那份不可变快照;即使另一管道段随后发布了
+// 新 PATH,本段用 PATH=A 定位后也不能按 PATH=B 装配子进程环境。
+func TestSyncSearchPathReturnsStablePerCommandSnapshot(t *testing.T) {
+	s := NewSession()
+	defer s.Close()
+	first := s.syncSearchPath(expand.ListEnviron("PATH=C:/wb-path-a"))
+	second := s.syncSearchPath(expand.ListEnviron("PATH=C:/wb-path-b"))
+	if first == nil || second == nil || first == second || first.search == second.search {
+		t.Fatalf("PATH updates must publish distinct snapshots: first=%+v second=%+v", first, second)
+	}
+	if first.search == s.searchPath() {
+		t.Fatalf("the earlier command snapshot was mutated after a later PATH update: first=%q current=%q", first.search, s.searchPath())
+	}
+}
+
+// TestPipeProbeHelper 是被下面管道回归拉起的测试二进制入口:收到环境变量时
+// 打印自己的可执行文件路径与收到的 PATH 后立刻退出,不输出测试框架的 PASS 行。
+func TestPipeProbeHelper(t *testing.T) {
+	mode := os.Getenv("WB_PIPE_PROBE_HELPER")
+	if mode == "" {
+		return
+	}
+	exe, _ := os.Executable()
+	fmt.Printf("PROBE|%s|%s|%s|%s\n", mode, os.Args[0], exe, os.Getenv("PATH"))
+	os.Exit(0)
+}
+
+// 管道两段并发执行,各自带不同的 PATH 前缀。每段都必须按自己的快照定位并装配
+// 子进程环境,不能出现「在 A 找到可执行文件、却拿到 B 的 PATH」的交叉配对。
+func TestPipelineSegmentsKeepOwnPathSnapshot(t *testing.T) {
+	if gitBashUsrBin() == "" {
+		t.Skip("Git Bash 不在标准位置,跳过外部工具管道用例")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeDir := func(mode string) string {
+		dir := filepath.Join(t.TempDir(), "bin-"+mode)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(dir, "wb-pipe-probe.exe")
+		if err := os.Link(self, dst); err != nil {
+			data, rerr := os.ReadFile(self)
+			if rerr != nil {
+				t.Fatalf("copy test binary: %v", rerr)
+			}
+			if werr := os.WriteFile(dst, data, 0o755); werr != nil {
+				t.Fatalf("write test binary helper: %v", werr)
+			}
+		}
+		return dir
+	}
+	dirA := makeDir("A")
+	dirB := makeDir("B")
+	pathA := filepath.ToSlash(dirA)
+	pathB := filepath.ToSlash(dirB)
+	outA := filepath.ToSlash(filepath.Join(t.TempDir(), "a.txt"))
+	script := fmt.Sprintf(`WB_PIPE_PROBE_HELPER=A PATH="%s;$PATH" wb-pipe-probe -test.run=TestPipeProbeHelper > "%s" | `+
+		`WB_PIPE_PROBE_HELPER=B PATH="%s;$PATH" wb-pipe-probe -test.run=TestPipeProbeHelper`, pathA, outA, pathB)
+
+	s := NewSession()
+	defer s.Close()
+	for round := 0; round < 5; round++ {
+		_ = os.Remove(outA)
+		out, exit, errsOut := s.Run(context.Background(), script, false)
+		if exit != 0 {
+			t.Fatalf("round %d: pipeline failed: exit=%d errs=%v out=%q", round, exit, errsOut, out)
+		}
+		if b, err := os.ReadFile(outA); err == nil {
+			out += string(b)
+		}
+		var sawA, sawB bool
+		for _, line := range nonEmptyLines(out) {
+			parts := strings.Split(line, "|")
+			if len(parts) < 5 || parts[0] != "PROBE" {
+				continue
+			}
+			mode, args0, exe, gotPath := parts[1], parts[2], parts[3], strings.Join(parts[4:], "|")
+			wantDir := strings.ToLower(filepath.ToSlash(dirA))
+			if mode == "B" {
+				wantDir = strings.ToLower(filepath.ToSlash(dirB))
+			}
+			if mode == "A" {
+				sawA = true
+			} else if mode == "B" {
+				sawB = true
+			}
+			combined := strings.ToLower(filepath.ToSlash(args0 + "|" + exe + "|" + gotPath))
+			if !strings.Contains(combined, wantDir) {
+				t.Fatalf("round %d: segment %s paired with wrong PATH/executable: %q", round, mode, line)
+			}
+			for other, otherDir := range map[string]string{"A": pathA, "B": pathB} {
+				if other == mode {
+					continue
+				}
+				if strings.Contains(strings.ToLower(filepath.ToSlash(gotPath)), strings.ToLower(otherDir)) &&
+					!strings.Contains(strings.ToLower(filepath.ToSlash(gotPath)), wantDir) {
+					t.Fatalf("round %d: segment %s received %s's PATH: %q", round, mode, other, line)
+				}
+			}
+		}
+		if !sawA || !sawB {
+			t.Fatalf("round %d: missing probe output: A=%v B=%v out=%q", round, sawA, sawB, out)
+		}
+	}
+}
+
 // 疑似 MSYS 写法的判定表:盘符冒号(下标 1)与 UNC 不算;`/` 开头、冒号在下标 0
 // 或下标 ≥2 都算 —— 这些是 bash 习惯写法在 Windows PATH 里留下的全部痕迹形态。
 // 相对条目不归这个判定管(它的语义本身就存疑,见实现注释)。
