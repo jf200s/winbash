@@ -35,15 +35,41 @@ func newWarmSlot(start func(context.Context) (*Conn, error)) *WarmSlot {
 	return w
 }
 
+type WarmState uint8
+
+const (
+	WarmIdle WarmState = iota
+	WarmStarting
+	WarmReady
+	WarmFailed
+	WarmClaimed
+)
+
+type WarmStatus struct {
+	State WarmState
+	PID   int
+}
+
 // Status 只报未被领取的进程，不等握手，不暴露引擎的 stderr。
-func (w *WarmSlot) Status() (pid int, failed bool) {
+func (w *WarmSlot) Status() WarmStatus {
 	if w == nil {
-		return 0, false
+		return WarmStatus{}
 	}
 	if conn := w.conn.Load(); conn != nil {
-		return conn.Pid(), false
+		if conn.Dead() {
+			return WarmStatus{State: WarmFailed}
+		}
+		return WarmStatus{State: WarmReady, PID: conn.Pid()}
 	}
-	return 0, w.failed.Load()
+	select {
+	case <-w.done:
+		if w.failed.Load() {
+			return WarmStatus{State: WarmFailed}
+		}
+		return WarmStatus{State: WarmClaimed}
+	default:
+		return WarmStatus{State: WarmStarting}
+	}
 }
 
 // Take 至多让一个请求等握手，其他会话照常并行冷启动。取消等待不损坏预热。
@@ -60,7 +86,12 @@ func (w *WarmSlot) Take(ctx context.Context) (*Conn, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return w.conn.Swap(nil), nil
+		conn := w.conn.Swap(nil)
+		if conn != nil && conn.Dead() {
+			_ = conn.Close()
+			return nil, nil
+		}
+		return conn, nil
 	}
 }
 

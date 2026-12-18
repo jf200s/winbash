@@ -1126,23 +1126,56 @@ func (s *Session) Close() error {
 	return err
 }
 
+type EngineState uint8
+
+const (
+	EngineNotStarted EngineState = iota
+	EngineRunning
+	EngineUnavailable
+)
+
+type EngineSnapshot struct {
+	State EngineState
+	PID   int
+	Calls int
+	Err   string
+}
+
+func (s EngineSnapshot) String() string {
+	switch s.State {
+	case EngineRunning:
+		return fmt.Sprintf("pwsh=pid=%d calls=%d", s.PID, s.Calls)
+	case EngineUnavailable:
+		return "pwsh=unavailable(" + s.Err + ")"
+	default:
+		return "pwsh=not-started"
+	}
+}
+
+// EngineSnapshot 返回 ② 层引擎的结构化状态，供状态文本与内部判定共用。
+func (s *Session) EngineSnapshot() EngineSnapshot {
+	s.engineMu.Lock()
+	conn, err := s.engine, s.engineErr
+	s.engineMu.Unlock()
+	// Calls 自己要拿连接锁,可能等正在运行的命令;此时不再持有 engineMu。
+	if conn != nil {
+		if conn.Dead() {
+			return EngineSnapshot{}
+		}
+		return EngineSnapshot{State: EngineRunning, PID: conn.Pid(), Calls: conn.Calls()}
+	}
+	if err != nil {
+		return EngineSnapshot{State: EngineUnavailable, Err: err.Error()}
+	}
+	return EngineSnapshot{}
+}
+
 // EngineStatus 报告 ② 层引擎的现状,给 --status 用。
 //
 // 「引擎起没起」是排错时第一个要问的问题:懒启动意味着一个只跑 ① 层的会话
 // 根本没有 pwsh 子进程,而使用者看到的只是"svc 很慢"。
 func (s *Session) EngineStatus() string {
-	s.engineMu.Lock()
-	conn, err := s.engine, s.engineErr
-	s.engineMu.Unlock()
-	// Calls 自己要拿连接锁,可能等正在运行的命令;此时不再持有 engineMu。
-	switch {
-	case conn != nil:
-		return fmt.Sprintf("pwsh=pid=%d calls=%d", conn.Pid(), conn.Calls())
-	case err != nil:
-		return "pwsh=unavailable(" + err.Error() + ")"
-	default:
-		return "pwsh=not-started"
-	}
+	return s.EngineSnapshot().String()
 }
 
 // Dir 返回会话当前的工作目录。cd 之后它会跟着变。

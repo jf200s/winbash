@@ -67,7 +67,7 @@ func newTestEntry(t *testing.T, name string, workerDone chan struct{}) *sessionE
 		lastUsed:   time.Now(),
 		workerDone: workerDone,
 		snapDir:    sess.Dir(),
-		snapPwsh:   sess.EngineStatus(),
+		snapPwsh:   sess.EngineSnapshot(),
 	}
 }
 
@@ -89,16 +89,16 @@ func newTestEntry(t *testing.T, name string, workerDone chan struct{}) *sessionE
 // 白盒这里要钉的是分支选择:busy=true 时**必须**返回 snapDir/snapPwsh,
 // 哪怕 sess 的实时 Dir() 是另一个值。
 func TestEntryStatusLockedPrefersSnapshotWhenBusy(t *testing.T) {
-	// 1) e 为 nil:会话还没建起来,给空 cwd 与调用方指定的 fallback。
-	if dir, pwsh := entryStatusLocked(nil, "FALLBACK"); dir != "" || pwsh != "FALLBACK" {
-		t.Fatalf("nil 会话应当给 (\"\", fallback),得到 (%q, %q)", dir, pwsh)
+	// 1) e 为 nil:会话还没建起来,给空 cwd 与零值 not-started 快照。
+	if dir, pwsh := entryStatusLocked(nil); dir != "" || pwsh.State != shell.EngineNotStarted || pwsh.String() != "pwsh=not-started" {
+		t.Fatalf("nil 会话应当给 (\"\", not-started),得到 (%q, %+v)", dir, pwsh)
 	}
 
 	e := newTestEntry(t, "busy-session", nil)
 
 	// 2) 不忙:返回**实时**值(此刻没有 worker 在用它,读是安全的)。
 	realDir := e.sess.Dir()
-	dir, _ := entryStatusLocked(e, "FALLBACK")
+	dir, _ := entryStatusLocked(e)
 	if dir != realDir {
 		t.Fatalf("不忙时应当读实时 Dir()=%q,得到 %q", realDir, dir)
 	}
@@ -107,19 +107,46 @@ func TestEntryStatusLockedPrefersSnapshotWhenBusy(t *testing.T) {
 	//    这样"读了实时"会立刻被断言抓住 —— 若两者同值,测试就变成假绿。
 	e.busy = true
 	e.snapDir = `Z:\snapshot-only\dir`
-	e.snapPwsh = "pwsh=SNAPSHOT"
-	dir, pwsh := entryStatusLocked(e, "FALLBACK")
+	e.snapPwsh = shell.EngineSnapshot{State: shell.EngineRunning, PID: 4242, Calls: 7}
+	dir, pwsh := entryStatusLocked(e)
 	if dir != `Z:\snapshot-only\dir` {
 		t.Fatalf("busy 时必须读快照,得到 %q —— 读了实时值就是数据竞争"+
 			"(shell.Session 不并发安全)", dir)
 	}
-	if pwsh != "pwsh=SNAPSHOT" {
-		t.Fatalf("busy 时 pwsh 也必须读快照,得到 %q", pwsh)
+	if pwsh.State != shell.EngineRunning || pwsh.PID != 4242 || pwsh.Calls != 7 {
+		t.Fatalf("busy 时必须返回结构化 pwsh 快照,得到 %+v", pwsh)
 	}
 }
 
-// ★ worker 没在预算内退出时,waitWorker 必须**放弃等待**并返回 false。
-//
+func TestWriteEngineStatusUsesStructuredSnapshots(t *testing.T) {
+	d := newTestDaemon()
+	var b strings.Builder
+	d.writeEngineStatus(&b)
+	if b.String() != "engine=cold\n" {
+		t.Fatalf("empty daemon status = %q", b.String())
+	}
+	e := &sessionEntry{snapPwsh: shell.EngineSnapshot{}}
+	d.sessions["s"] = e
+	b.Reset()
+	d.writeEngineStatus(&b)
+	if b.String() != "engine=cold\n" {
+		t.Fatalf("not-started session must not report warm: %q", b.String())
+	}
+	e.snapPwsh = shell.EngineSnapshot{State: shell.EngineRunning, PID: 55, Calls: 2}
+	b.Reset()
+	d.writeEngineStatus(&b)
+	if b.String() != "engine=warm\n" {
+		t.Fatalf("running session status = %q", b.String())
+	}
+	e.snapPwsh = shell.EngineSnapshot{State: shell.EngineUnavailable, Err: "boom"}
+	b.Reset()
+	d.writeEngineStatus(&b)
+	if b.String() != "engine=failed\n" {
+		t.Fatalf("unavailable session status = %q", b.String())
+	}
+}
+
+// ★ worker 没在预算内退出时,waitWorker 必须**放弃等待**并返回 false。//
 // closeSessions 靠这个返回值决定"跳过主动关闭、让会话随进程回收"。若它退化成
 // "一直等到 worker 退出",一次卡死的 worker 就会让 `--stop` 永久挂住 ——
 // 而 `--stop` 是版本不匹配时唯一的处置(见 README),挂住等于把唯一出口也堵了。

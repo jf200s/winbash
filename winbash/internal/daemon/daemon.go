@@ -100,7 +100,7 @@ type sessionEntry struct {
 	// 为什么要快照:--status 不再排队,它会与 job **并发**执行,而 shell.Session 明确
 	// 不并发安全(见 Session 的注释)—— busy 时直接读 Dir()/EngineStatus() 就是数据竞争。
 	snapDir     string
-	snapPwsh    string
+	snapPwsh    shell.EngineSnapshot
 	snapOptions shell.OptionState
 
 	// stopped 表示该会话已禁止新投递,worker 正在或已经退出(受 daemon.mu 保护)。
@@ -751,7 +751,7 @@ func (d *daemon) pickSession(name string, deadline time.Time) (*sessionEntry, er
 		retire:     make(chan struct{}),
 		// 建会话这一刻没有任何 job 在跑,是安全读 Session 字段的时机之一。
 		snapDir:     sess.Dir(),
-		snapPwsh:    sess.EngineStatus(),
+		snapPwsh:    sess.EngineSnapshot(),
 		snapOptions: sess.OptionState(),
 	}
 
@@ -896,7 +896,7 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 		// 同会话只有一个 worker,此刻没有任何人正用这条 Session —— 这是唯一能安全读
 		// 它字段的时刻。取完再进锁写回 entry,给 --status 用(见 statusText)。
 		options := e.sess.OptionState()
-		dir, pwsh := e.sess.Dir(), e.sess.EngineStatus()
+		dir, pwshSnap := e.sess.Dir(), e.sess.EngineSnapshot()
 		d.mu.Lock()
 		d.running--
 		e.inFlight--
@@ -910,7 +910,7 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 		// 而 idle=2s + `echo` 同条件仍存活。真实后果是任何超过 30 分钟的
 		// `go test` / 构建跑完之后,常驻 daemon 立刻消失、白丢一次冷启。
 		d.lastUsed = time.Now()
-		e.snapDir, e.snapPwsh = dir, pwsh
+		e.snapDir, e.snapPwsh = dir, pwshSnap
 		e.snapOptions = options
 		d.mu.Unlock()
 	}()
@@ -1071,7 +1071,7 @@ func (d *daemon) statusText(conn net.Conn) string {
 	// cwd 用默认会话的目录(它跟着 cd 变)。默认会话还没建起来时(还没有任何一条
 	// 命令落到它)报 daemon 进程自己的 cwd —— 不编一个值,也不为了打印去建会话:
 	// --status 必须零副作用。
-	cwd, pwsh := entryStatusLocked(d.sessions[""], "pwsh=not-started")
+	cwd, pwshSnap := entryStatusLocked(d.sessions[""])
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
@@ -1080,7 +1080,7 @@ func (d *daemon) statusText(conn net.Conn) string {
 	fmt.Fprintf(&b, "pid=%d\n", os.Getpid())
 	fmt.Fprintf(&b, "cwd=%s\n", cwd)
 	fmt.Fprintf(&b, "addr=%s\n", conn.LocalAddr())
-	fmt.Fprintf(&b, "%s\n", pwsh)
+	fmt.Fprintf(&b, "%s\n", pwshSnap)
 	fmt.Fprintf(&b, "sessions=%d running=%d\n", len(d.sessions), d.running)
 
 	d.writeEngineStatus(&b)
@@ -1096,7 +1096,7 @@ func (d *daemon) statusText(conn net.Conn) string {
 			continue // 默认会话已经在上面那几行了
 		}
 		e := d.sessions[name]
-		_, st := entryStatusLocked(e, "pwsh=not-started")
+		_, st := entryStatusLocked(e)
 		fmt.Fprintf(&b, "session=%s %s idle=%ds\n", e.name, st, int(time.Since(e.lastUsed).Seconds()))
 	}
 	// 在旧行之后追加。只读 worker 留下的快照,不执行会触发 EXIT 的探测脚本。
@@ -1109,45 +1109,49 @@ func (d *daemon) statusText(conn net.Conn) string {
 	return b.String()
 }
 
-// 已持 d.mu。只读上次完成的快照，不能为查状态等待握手或正在执行的命令。
+// 已持 d.mu。只读上次完成的结构化快照，不能为查状态等待握手或正在执行的命令。
 // warm 表示至少有一个可用引擎，并不意味着不同会话可以共享它。
 func (d *daemon) writeEngineStatus(b *strings.Builder) {
-	pid, failed := d.standby.Status()
+	st := d.standby.Status()
 	state := "cold"
-	if pid != 0 {
+	failed := st.State == pwsh.WarmFailed
+	switch st.State {
+	case pwsh.WarmReady:
 		state = "warm"
-	} else {
-		for _, e := range d.sessions {
-			if strings.HasPrefix(e.snapPwsh, "pwsh=pid=") {
-				state = "warm"
-				break
-			}
-			failed = failed || strings.HasPrefix(e.snapPwsh, "pwsh=unavailable(")
-		}
-		if state == "cold" && failed {
-			state = "failed"
+	case pwsh.WarmStarting:
+		state = "warming"
+	}
+	for _, e := range d.sessions {
+		switch e.snapPwsh.State {
+		case shell.EngineRunning:
+			state = "warm"
+		case shell.EngineUnavailable:
+			failed = true
 		}
 	}
+	if state != "warm" && state != "warming" && failed {
+		state = "failed"
+	}
 	fmt.Fprintf(b, "engine=%s\n", state)
-	if pid != 0 {
-		fmt.Fprintf(b, "prewarm_pid=%d\n", pid)
+	if st.State == pwsh.WarmReady {
+		fmt.Fprintf(b, "prewarm_pid=%d\n", st.PID)
 	}
 }
 
-// entryStatusLocked 返回一条会话的 (cwd, pwsh 状态行)。调用方必须持 d.mu。
+// entryStatusLocked 返回一条会话的 (cwd, 结构化 pwsh 状态)。调用方必须持 d.mu。
 //
-// e 为 nil(会话还没建起来)时给空 cwd 与 fallback,由调用方决定兜底值。
+// e 为 nil(会话还没建起来)时给空 cwd 与 not-started。
 // 会话正忙时**读快照**:此时 Session 正被 worker 使用,直接读它的字段是数据竞争
 // (shell.Session 明确不并发安全),而 --status 现在是一个并发路径,不再排队。
-func entryStatusLocked(e *sessionEntry, fallback string) (dir, pwsh string) {
+func entryStatusLocked(e *sessionEntry) (dir string, pwsh shell.EngineSnapshot) {
 	if e == nil {
-		return "", fallback
+		return "", shell.EngineSnapshot{}
 	}
 	if e.busy {
 		return e.snapDir, e.snapPwsh
 	}
 	// 不忙 = 没有 worker 正在用它,此时读是安全的,而且拿到的是最新值。
-	return e.sess.Dir(), e.sess.EngineStatus()
+	return e.sess.Dir(), e.sess.EngineSnapshot()
 }
 
 // closeConnGracefully 优雅关闭一条连接。
