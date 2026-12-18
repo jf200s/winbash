@@ -435,10 +435,8 @@ func decodeAny(raw string) (any, error) {
 	if s == "" {
 		return nil, nil
 	}
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
 	var v any
-	if err := dec.Decode(&v); err != nil {
+	if err := decodeRecordJSON(s, &v); err != nil {
 		return nil, fmt.Errorf("② 层的返回值不是合法 JSON: %w", err)
 	}
 	return v, nil
