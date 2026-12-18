@@ -167,7 +167,7 @@ func Serve(endpoint string, idleTimeout, readTimeout time.Duration) error {
 
 // Options 的零值与 Serve 相同。
 type Options struct {
-	Ready       func() error // 端口文件就绪后、接受请求前，自动拉起的 daemon 在这里换掉启动 stderr。
+	Ready       func() error // 内部初始化与 ACL 完成、发布地址/token 之前调用；失败拒绝启动并清理未发布文件
 	PrewarmPwsh bool
 }
 
@@ -221,27 +221,9 @@ func ServeWithOptions(endpoint string, idleTimeout, readTimeout time.Duration, o
 		}
 		return fmt.Errorf("daemon: %w; 已删除刚创建的端口文件 %s,daemon 拒绝启动", err, endpoint)
 	}
-	if err := os.WriteFile(endpoint, []byte(ln.Addr().String()+"\n"+token+"\n"), 0o600); err != nil {
-		_ = os.Remove(endpoint)
-		return fmt.Errorf("daemon: 写端口文件失败: %w", err)
-	}
-	// 写 token 用的是**重新打开**的句柄(前面收紧 ACL 时那个 f 已经关了)。
-	// 覆盖写本身不改 ACL,但「收紧」与「重开」之间理论上仍有被替换/重开的缝 ——
-	// 再收紧一次把它封死:此刻文件里已经是 token,绝不能让它停在未收紧的 ACL 上。
-	// 失败处理与第一次收紧一致:删除文件、拒绝启动,不留含 token 的残留。
-	if err := restrictEndpointFile(endpoint); err != nil {
-		if rmErr := os.Remove(endpoint); rmErr != nil {
-			return fmt.Errorf("daemon: %w; 删除端口文件也失败(%v),文件仍在 %s 且含 token,请手工删除;daemon 拒绝启动", err, rmErr, endpoint)
-		}
-		return fmt.Errorf("daemon: %w; 已删除含 token 的端口文件 %s,daemon 拒绝启动", err, endpoint)
-	}
-	defer removeIfOwned(endpoint, ln.Addr().String())
-	if opts.Ready != nil {
-		if err := opts.Ready(); err != nil {
-			return err
-		}
-	}
 
+	// 先完成内部初始化，再调用 Ready 钩子；Ready 失败或延迟时端口文件仍为空，
+	// 外部看不到地址与 token。只有 Ready 成功后才发布内容。
 	stopCtx, stopStop := context.WithCancel(context.Background())
 	now := time.Now()
 	d := &daemon{
@@ -279,6 +261,30 @@ func ServeWithOptions(endpoint string, idleTimeout, readTimeout time.Duration, o
 		d.closeSessions(d.takeSessions(), 2*time.Second)
 		stopStop()
 	}()
+
+	if opts.Ready != nil {
+		if err := opts.Ready(); err != nil {
+			if rmErr := removeUnpublishedEndpoint(endpoint); rmErr != nil {
+				return fmt.Errorf("daemon: 启动就绪回调失败: %w; 清理未发布端口文件也失败: %v", err, rmErr)
+			}
+			return fmt.Errorf("daemon: 启动就绪回调失败: %w", err)
+		}
+	}
+
+	if err := os.WriteFile(endpoint, ipc.EndpointContent(ln.Addr().String(), token), 0o600); err != nil {
+		_ = os.Remove(endpoint)
+		return fmt.Errorf("daemon: 写端口文件失败: %w", err)
+	}
+	// 写 token 用的是**重新打开**的句柄(前面收紧 ACL 时那个 f 已经关了)。
+	// 覆盖写本身不改 ACL,但「收紧」与「重开」之间理论上仍有被替换/重开的缝 ——
+	// 再收紧一次把它封死:此刻文件里已经是 token,绝不能让它停在未收紧的 ACL 上。
+	// 失败处理与第一次收紧一致:删除文件、拒绝启动,不留含 token 的残留。
+	if err := restrictEndpointFile(endpoint); err != nil {
+		if rmErr := os.Remove(endpoint); rmErr != nil {
+			return fmt.Errorf("daemon: %w; 删除端口文件也失败(%v),文件仍在 %s 且含 token,请手工删除;daemon 拒绝启动", err, rmErr, endpoint)
+		}
+		return fmt.Errorf("daemon: %w; 已删除含 token 的端口文件 %s,daemon 拒绝启动", err, endpoint)
+	}
 
 	release()
 	if opts.PrewarmPwsh {
@@ -391,7 +397,7 @@ func (d *daemon) stopAccepting() {
 		// 紧接着来的 client 若读到还在的端口文件,就会连上一个**正在退出**的监听 ——
 		// 实测表现为 "An existing connection was forcibly closed by the remote host"。
 		// 删掉它,后来的 client 就会去拉一个新 daemon(那才是它想要的)。
-		removeIfOwned(d.endpoint, d.addr)
+		removeIfOwnedInstance(d.endpoint, d.addr, d.token)
 	})
 }
 
@@ -1359,13 +1365,32 @@ func sameDir(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(ia, ib)
 }
 
-// removeIfOwned 只在端口文件里**还是自己的地址**时才删除它。
-//
-// 为什么必须这么谨慎:daemon A 正在退出时,client 可能已经拉起了 daemon B,
-// 并把同一个端口文件写成了 B 的地址。A 若照删不误,就会把 B 的文件删掉 ——
-// 之后每个 client 都看到「没在运行」,而后台还挂着一个完好的 B,
-// 谁也找不到它。实测 `--stop` 之后紧接着一条命令就会撞上这个窗口。
+// removeUnpublishedEndpoint 清理 Ready 失败时仍为空的端口文件。
+// 只有确认内容为空才删：若文件已被别的实例写入内容，宁可保留也不误删。
+func removeUnpublishedEndpoint(endpoint string) error {
+	b, err := os.ReadFile(endpoint)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if strings.TrimSpace(string(b)) != "" {
+		return fmt.Errorf("端口文件已有内容，拒绝删除非空文件")
+	}
+	if err := os.Remove(endpoint); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// removeIfOwned 保留只按地址判断的入口；生产路径用 removeIfOwnedInstance，
+// 按地址 + token（每次启动随机生成，即实例代际）确认仍是同一代才删除。
 func removeIfOwned(endpoint, mine string) {
+	removeIfOwnedInstance(endpoint, mine, "")
+}
+
+func removeIfOwnedInstance(endpoint, mineAddr, mineToken string) {
 	b, err := os.ReadFile(endpoint)
 	if err != nil {
 		// 读不到就判断不了"这是不是自己的",于是不敢删 —— 这一步是对的,但不能**无声**。
@@ -1383,9 +1408,15 @@ func removeIfOwned(endpoint, mine string) {
 		}
 		return
 	}
-	// 端口文件是两行(地址 + token),只比第一行。
-	first := strings.TrimSpace(strings.SplitN(strings.TrimSpace(string(b)), "\n", 2)[0])
-	if first == mine {
+	// 端口文件是两行(地址 + token);只删与本实例完全一致(地址与 token 都相同)
+	// 的文件，避免同一地址被新实例复用时旧实例退出/清理误删新一代的端点。
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	curAddr := strings.TrimSpace(lines[0])
+	curToken := ""
+	if len(lines) > 1 {
+		curToken = strings.TrimSpace(lines[1])
+	}
+	if curAddr == mineAddr && (mineToken == "" || curToken == mineToken) {
 		// 删除失败必须**报出来**,不能 `_ = os.Remove(...)`。
 		//
 		// 理由:这个文件是我们自己建的,删不掉意味着这个 endpoint 从此指向一个
