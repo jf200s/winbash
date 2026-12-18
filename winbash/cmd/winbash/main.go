@@ -197,6 +197,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
+	// 负时长是误配置，不能静默等同于「不设限/永不退出」；无限制必须显式写 0。
+	if timeout < 0 {
+		fmt.Fprintf(stderr, "winbash: --timeout 不能为负数（%s）；0 表示不设限\n", timeout)
+		return 2
+	}
+	if idle < 0 {
+		fmt.Fprintf(stderr, "winbash: --idle 不能为负数（%s）；0 表示永不退出\n", idle)
+		return 2
+	}
+
 	// 销毁状态必须是独立的显式动作;绝不把环境变量中的会话名当作目标。
 	if forget != "" {
 		delete(explicit, "forget-session")
@@ -298,7 +308,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// `--json --status` 同样把 --json 静默吞掉。与上面 --fresh/--session 的守卫同一原则:
 	// --serve/--stop/--status 只用于 daemon 管理,组合不合法就响亮拒绝。
 	scriptGiven := explicit["c"] || explicit["script"] || len(fs.Args()) > 0
-	if *batch && (scriptGiven || serve || stop || status || detach || wait.count != 0 || *jsonBatch || explicit["json"] || explicit["j"]) {
+	if *batch && (scriptGiven || serve || stop || status || detach || wait.count != 0 || *jsonBatch || jsonOut) {
 		fmt.Fprintln(stderr, "winbash: --batch 从 stdin 读取脚本数组，不能与 -c、位置参数、管理操作、--detach、--wait、--json 或 --json-batch 同用")
 		return 2
 	}
@@ -306,7 +316,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "winbash: -c / 位置参数是要执行的脚本;--serve/--stop/--status 只用于 daemon 管理,不能同用")
 		return 2
 	}
-	if (explicit["json"] || explicit["j"]) && (serve || stop || status) {
+	if jsonOut && (serve || stop || status) {
 		fmt.Fprintln(stderr, "winbash: --json/-j 只用于执行脚本的输出;--serve/--stop/--status 只用于 daemon 管理,不能同用")
 		return 2
 	}

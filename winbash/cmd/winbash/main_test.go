@@ -869,6 +869,81 @@ func TestEmptyCScriptDoesNotExecutePositional(t *testing.T) {
 	}
 }
 
+func TestNegativeDurationFlagsAreUsageErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"timeout separated", []string{"--timeout", "-1s", "--status", "--endpoint", tmpEndpoint(t)}, "--timeout"},
+		{"timeout equals", []string{"--timeout=-500ms", "--status", "--endpoint", tmpEndpoint(t)}, "--timeout"},
+		{"idle separated", []string{"--idle=-1ns", "--status", "--endpoint", tmpEndpoint(t)}, "--idle"},
+		{"idle equals", []string{"--idle", "-1m", "--status", "--endpoint", tmpEndpoint(t)}, "--idle"},
+	} {
+		code, out, errOut := runCLI(t, tc.args...)
+		if code != 2 || out != "" || !strings.Contains(errOut, tc.want) || !strings.Contains(errOut, "0") {
+			t.Errorf("%s: exit=%d out=%q stderr=%q, want exit=2 并指出 %s 与 0 的语义", tc.name, code, out, errOut, tc.want)
+		}
+	}
+	// 显式 0 仍表示「不设限/永不退出」，是合法值而不是负数误配置。
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--timeout", "0", "--status", "--endpoint", tmpEndpoint(t)}, "timeout"},
+		{[]string{"--idle", "0s", "--status", "--endpoint", tmpEndpoint(t)}, "idle"},
+	} {
+		code, _, errOut := runCLI(t, tc.args...)
+		if code == 2 || strings.Contains(errOut, "不能为负数") {
+			t.Errorf("显式 0 不应被当成负时长拒绝: %v exit=%d stderr=%q", tc.args, code, errOut)
+		}
+	}
+}
+
+func TestDoubleDashStopsFlagParsing(t *testing.T) {
+	ep := tmpEndpoint(t)
+	startDaemon(t, ep)
+	t.Cleanup(func() { _, _, _ = runCLI(t, "--stop", "--endpoint", ep) })
+
+	// `--` 之后的 -dash/--json 都是位置参数：有 -c 时按 $0/$1 原样绑定。
+	code, out, errOut := runCLI(t, "--endpoint", ep, "-c", `printf '%s|%s\n' "$0" "$1"`, "--", "-dash", "--json")
+	if code != 0 || strings.TrimSpace(out) != "-dash|--json" {
+		t.Fatalf("-- 后参数未按位置参数传递: exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	// 没有 -c 时，`--` 之后的位置参数组成脚本（开头的 --json 不会被当成 flag 吞掉）。
+	code, out, errOut = runCLI(t, "--endpoint", ep, "--", "echo", "--json")
+	if code != 0 || strings.TrimSpace(out) != "--json" {
+		t.Fatalf("无 -c 时 -- 后位置参数应拼成脚本: exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+}
+
+func TestBooleanNegationContract(t *testing.T) {
+	ep := tmpEndpoint(t)
+	startDaemon(t, ep)
+	t.Cleanup(func() { _, _, _ = runCLI(t, "--stop", "--endpoint", ep) })
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"detach=false runs directly", []string{"--detach=false", "-c", "echo direct"}, "direct"},
+		{"strict-cwd=false runs", []string{"--strict-cwd=false", "-c", "echo nosc"}, "nosc"},
+		{"wait=false without detach runs", []string{"--wait=false", "-c", "echo nowait"}, "nowait"},
+		{"json=false text output", []string{"--json=false", "-c", "echo plain"}, "plain"},
+	} {
+		args := append([]string{"--endpoint", ep}, tc.args...)
+		code, out, errOut := runCLI(t, args...)
+		if code != 0 || strings.TrimSpace(out) != tc.want || errOut != "" {
+			t.Errorf("%s: exit=%d out=%q stderr=%q", tc.name, code, out, errOut)
+		}
+	}
+	// 显式 json=false 不作为管理动作的冲突开关。
+	if code, out, errOut := runCLI(t, "--endpoint", ep, "--json=false", "--status"); code != 0 || !strings.Contains(out, "pid=") || errOut != "" {
+		t.Errorf("--json=false --status: exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+}
+
 func TestFreshFalseExplicitBehavior(t *testing.T) {
 	ep := tmpEndpoint(t)
 	startDaemon(t, ep)

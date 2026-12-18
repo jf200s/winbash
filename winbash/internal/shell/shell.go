@@ -880,8 +880,8 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 			} else {
 				fmt.Fprintln(hc.Stderr, errs.Errorf(args[0],
 					"Windows 批处理("+ext+")不能直接执行,且这条垫片不是可识别的 npm/node 形状",
-					"用 `cmd /c ...` 显式调它;若确认要 winbash 代劳,先 `export "+envCmdShellFallback+
-						"=1`(代价:参数会经 cmd 的解析器,`&` `|` `^` `%VAR%` 会被重新解释)"))
+					"用 `cmd /c ...` 显式调它;若确认要 winbash 代劳,在**启动 daemon 前**设置 "+envCmdShellFallback+
+						"=1(已运行的 daemon 需先 winbash --stop;会话内 export 不会改变 daemon 环境;代价:参数会经 cmd 的解析器,`&` `|` `^` `%VAR%` 会被重新解释)"))
 				return interp.ExitStatus(errs.ExitNoExec)
 			}
 		} else {

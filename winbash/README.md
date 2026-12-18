@@ -63,8 +63,8 @@ go build -o winbash.exe ./cmd/winbash
 | `--prewarm-pwsh` | 仅与 `--serve` 同用。后台提前启动一个 PowerShell 7 进程，占用相应内存，不阻塞监听。默认及自动拉起时不预热。见下文 |
 | `--stop` / `--status` | 停掉 / 查看 daemon(都不会把它拉起来)。两者都有 **5 s 上限**(`client.manageTimeout`),但那是**最后的保险**,不是常态:并发化之后它们**不再排队** —— op 分派在会话队列**之前**(见 `daemon.handleConn`),所以 daemon 正被一条长命令占着时它们仍会**立刻**返回真状态。5 s 只在 daemon 卡在关停这类极端情况下才兑现(端到端测试 `TestManageCommandsDoNotQueueBehindLongCommand` 钉着「忙时立刻返回」)。**`--stop` 的执行语义**:先把监听关掉、端口文件删掉(client 收到 OK 时 daemon 已经"消失"),再给正在跑的命令 **5 s 宽限**(`daemon.stopGrace`)让它收尾,到点仍在跑的会被取消 |
 | `--endpoint` | 端口文件路径,默认 `%TEMP%\winbash-<用户名>.port`(按用户名区分,同机多用户不互踩)。文件里是**两行**:地址 + 随机 token |
-| `--idle` | 空闲多久后 daemon 退出,默认 `30m`(`0` = 永不) |
-| `--timeout` | 单次请求超时,默认 `300s`（`0` = 不设限）。客户端从编码请求开始计时；daemon 从收齐请求帧开始计时，会话初始化、排队和执行共用一份预算，出队已超时的脚本不会启动。两端计时差包括编码和传输时间，客户端超时本身不保证脚本未执行。自动启动 daemon 的等待另计；嵌套执行也受超时约束。 |
+| `--idle` | 空闲多久后 daemon 退出,默认 `30m`(`0` = 永不；负数用法错误 `exit 2`) |
+| `--timeout` | 单次请求超时,默认 `300s`（`0` = 不设限；负数用法错误 `exit 2`）。客户端从编码请求开始计时；daemon 从收齐请求帧开始计时，会话初始化、排队和执行共用一份预算，出队已超时的脚本不会启动。两端计时差包括编码和传输时间，客户端超时本身不保证脚本未执行。自动启动 daemon 的等待另计；嵌套执行也受超时约束。 |
 | `--fresh` / `--no-state` | 这条命令跑在**一次性会话**里:前面的变量 / `set -e` / `trap` / 函数影响不到它,它设的也不留给后面的命令。默认**不用**,会话照旧持久(见下文「会话级状态」) |
 | `--strict-cwd` | **严格工作目录模式**:当前目录必须是可验证、可实际进入的绝对路径（daemon 在执行前重新验证，包括排队期间目录被删除的情况），否则返回非零且**不执行脚本**。默认关闭以保持旧交互兼容（切目录失败仅提示、仍在原目录执行）。支持 `-c`/`--script`、`--batch` 与 `--detach`；不能与 `--serve`/`--stop`/`--status`、`--json-batch` 同用（`exit 2`） |
 | `--session <名>` | 这条命令落到哪个**会话**。同名会话内严格 FIFO 串行、状态(变量 / 函数 / `set -e` / `trap`)照旧跨命令持久;不同名会话之间**真并行**。默认值取自环境变量 `WINBASH_SESSION_NAME`(并行子代理就不必每条命令都写这个 flag),空 = **默认会话**,与引入本选项之前完全等价。与 `--fresh` 不能同用(`exit 2`),也不能与 `--serve`/`--stop`/`--status` 同用(`exit 2`)。会话名须为合法 UTF-8 且不含控制字符(换行/制表/ESC/NUL 等),否则 `exit 2`;空串为默认会话。**嵌套调用里静默不生效**,见下文 |
@@ -102,6 +102,24 @@ AI 或脚本需要探测本机 winbash 时，优先用这三个纯本地命令�
 - `feature` 与 `output_modes` 列表去重并字典序稳定排序；新能力只增列，不删除或改名既有条目。
 - `protocol` 是 client/daemon 共用的 `ipc.ProtoVersion`；新旧 daemon 混用时的拒绝规则见「升级与协议版本」。发现接口本身不探测正在运行的 daemon。
 - 发布构建可在构建时用 `-ldflags "-X main.Version=<版本>"` 写入 `version`；未注入时为模块版本或 `devel`。
+
+### CLI 最小契约矩阵与迁移说明
+
+**迁移说明（负时长）**：此前 `--timeout`/`--idle` 给负数会被 `<=0` 当作「不设限 / 永不退出」，
+容易把误配置静默当成无限制。现在负数一律是用法错误（`exit 2`，stderr 点名旗标并提示用 `0`）；
+无限制必须显式写 `--timeout 0` / `--idle 0`。`0` 的既有含义不变，旧脚本若确实想无限制请改成 `0`。
+
+| 场景 | 契约 | 副作用 / 失败语义 |
+|---|---|---|
+| `--serve` / `--stop` / `--status` | 三者互斥，只能给一个；不能与 `-c`/`--script`、位置参数、`--json`、`--fresh`、`--session`、`--strict-cwd`、`--detach`/`--wait`、`--json-batch`、`--batch` 等脚本/JSON 参数同用（`exit 2`） | `--stop`/`--status` 不自动拉起 daemon；`--stop` 先关监听并删端点，再给运行中命令最多 5 s 宽限；管理操作不受协议版本检查阻挡 |
+| `--` | 终止 flag 解析；其后以 `-` 开头的词都是位置参数。有 `-c`/`--script` 时按 `$0/$1…` 原样绑定（含 `-dash`、`--json`）；没有 `-c`/`--script` 时位置参数拼成脚本文本 | `--detach` 子进程命令行同样在位置参数前补 `--`，避免二次被当 flag |
+| 空脚本 `-c ''` / `--script ''` | 显式给了脚本旗标但文本为空（或仅空白）→ `exit 2`；不会再拿位置参数顶替第二份脚本 | 不执行任何命令，无副作用 |
+| `--fresh=false` / `--no-state=false` | 布尔否定按实际值 false 处理：不启用一次性会话，仍复用默认/显式 `--session`；只有值为 true 才触发一次性会话及与显式 `--session` 的冲突（`exit 2`） | 环境变量 `WINBASH_SESSION_NAME` 只是 `--session` 默认值，不与 `--fresh` 冲突 |
+| `--json=false` / `--wait=false` / `--detach=false` / `--strict-cwd=false` | 显式 false 等同关闭该开关：例如 `--wait=false` 无 `--detach` 也可正常运行脚本；`--detach=false` 本进程直接执行；`--strict-cwd=false` 走旧 cwd 路径 | 与必须开启的互斥项同给仍拒绝（如 `--json-batch --json=false` → `exit 2`） |
+| `--timeout` / `--idle` | 默认 `300s` / `30m`；`0` 明确表示不设限 / 永不退出；负数 `exit 2` | `--timeout` 约束执行与排队（两端计时差见旗标说明）；自动拉起的 daemon 不转发 `--idle 0`，要永不退出请显式 `--serve --idle 0` |
+| `--json` / `--json-batch` / `--batch` | `--json` 是整次调用开关，写在 `-c` 前；`--json-batch` 自带 JSON，只接受 `-c` 中的 ② 层只读查询且不能配 `--json=false`/位置参数/管理/`--detach`；`--batch` 从 stdin 读 JSON 脚本数组，不能与 `-c`、位置参数、管理、`--detach`、`--wait`、`--json`、`--json-batch` 同用（冲突均 `exit 2`） | `--json-batch` 在执行前整批校验，写入类查询一条都不执行；`--batch` 按序执行、非事务，已发生的副作用不回滚；两者遇到超时/结果过大/传输失败都不保证完整结果，不要自动重放 |
+| `--detach` / `--wait` | `--detach` 必须配非空 `-c`/`--script`；`--wait` 必须配 `--detach` 且不能重复给（`exit 2`）。透传显式脚本参数并在位置参数前加 `--` | 父进程默认立即 `exit 0`，脚本结果只看日志；加 `--wait` 才等待并回传子进程真实退出码；`--wait` 自身不转发给子进程 |
+| `--strict-cwd` | 当前目录须为可验证、可进入的绝对目录，否则 `exit 1` 且不执行脚本；不能配管理开关或 `--json-batch`（`exit 2`）；`--detach` 透传 | 排队期间目录消失也不执行；非严格模式默认仍只提示并在原目录执行 |
 
 ### 后台任务:`cmd &` 与 `--detach`
 
@@ -220,7 +238,7 @@ winbash: client: daemon 没有协议版本(它是旧版),与本端(6)不兼容
 |---|---|---|
 | `WINBASH_SESSION_NAME` | 只给 **`--session`** 提供默认值(不碰管理开关) | 空 = 默认会话 |
 | `WINBASH_SESSION` | winbash **自己**派给 ③ 层子进程的标记,用来识别嵌套调用。使用者不该设它 | 不设 |
-| `WINBASH_CMD_SHELL` | 认不出的 `.cmd`/`.bat` 是否交 `cmd /c` 代跑(代价:参数经 cmd 重新解析) | **关** |
+| `WINBASH_CMD_SHELL` | 认不出的 `.cmd`/`.bat` 是否交 `cmd /c` 代跑(代价:参数经 cmd 重新解析)。**必须在启动 daemon 前设置**；会话内 `export` 不会改变已运行 daemon 的环境 | **关** |
 | `WINBASH_BENCH` | `go test ./cmd/winbash/ -run Latency` 是否跑延迟报告 | 关 |
 
 ## 可选的 PowerShell 预热
@@ -441,8 +459,11 @@ BRE 这一条是修过的:**早先默认按整串字面匹配**,于是这几个�
   npm 系模板(收尾是 `"%_prog%" "%_cli%" %*`,变量值能一路展开到真实路径),就把「它要调哪个
   node 脚本」翻译成一次直接 exec —— **使用者传来的参数一个字节都不经过 cmd**,`&` `|` `^`
   `%VAR%` 原样到达(实测 `npm exec -- node -e ... 'c&d' 'e%F%g'` 四个参数逐字一致)。
-  认不出来的批处理**保持拒绝**(`exit 126`)并给两条出路;想让 winbash 代劳可以显式
-  `export WINBASH_CMD_SHELL=1` 走 `cmd /c` 兜底 —— 但那条路会把参数交给 cmd 重新解析,
+  认不出来的批处理**保持拒绝**(`exit 126`)并给两条出路;想让 winbash 代劳必须**显式 opt-in**:
+  在**启动 daemon 之前**设置 `WINBASH_CMD_SHELL=1`(PowerShell: `$env:WINBASH_CMD_SHELL='1'` 后调用 winbash;
+  Git Bash: `WINBASH_CMD_SHELL=1 ./winbash.exe ...`;旧 daemon 已运行时先 `winbash --stop` 再设环境重新拉起)。
+  **会话内 `export WINBASH_CMD_SHELL=1` 只改变当前 shell 会话的变量,不会改变已运行 daemon 进程的环境,
+  因此不会打开兜底**;只想单次使用就直接写 `cmd /c ...`。兜底那条路会把参数交给 cmd 重新解析,
   所以它**默认关**,不替人做主。
 - 子进程拿到的是**同一条** PATH,所以 `xargs`、`find -exec`、`make` 这类"子进程再 exec"也能找到工具集。
 - **参数怎么送进去,这两类目标不是同一套规则。** Windows 上"父→子"的参数是拼成一条命令行字符串
@@ -458,6 +479,10 @@ BRE 这一条是修过的:**早先默认按整串字面匹配**,于是这几个�
     其余用 `'` 包),这条路不需要任何转义,任意字节串都能完整送达。判定靠"文件里有没有导入
     `msys-2.0.dll`/`cygwin1.dll`",结果按路径缓存且不进热路径。实现与实测表见
     `internal/shell/msysargv.go`。
+  - **`cmd.exe` / 批处理**是第三套规则:cmd 自己重新解析整条命令行,不是 MSVC CRT。Go 在
+    Windows 上只把 argv 拼成一条命令行字符串,`syscall.EscapeArg` 的规则挡不住 cmd 的元字符
+    (`&` `|` `^` `%VAR%` `!VAR!` 等)被二次解释。因此默认绝不把参数交给 `cmd /c`;
+    只有显式开启 `WINBASH_CMD_SHELL=1`(且必须在 daemon 启动前设置)才走那条兜底。
 
 
 ### ④ 层:兜底
