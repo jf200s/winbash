@@ -28,6 +28,7 @@ import (
 	"winbash/internal/procjob"
 	"winbash/internal/pwsh"
 	"winbash/internal/winmgmt"
+	"winbash/internal/winpath"
 )
 
 // dirOf 从 interp 的 handler context 里取当前目录(mvdan/sh 自己也是这么做的)。
@@ -141,14 +142,16 @@ type pathSnapshot struct {
 //     PATH 没了不该把定位也弄瞎 —— 与其让 ③ 层全盲,不如沿用上一份路径。
 //   - `unset PATH`(环境里有继承值,mvdan 的 unset 删掉覆盖层后 Get 会落回
 //     继承值):表现为「回到会话初始的 PATH」,派生跟着回到初始 searchPath。
-func (s *Session) syncSearchPath(env expand.Environ) {
+func (s *Session) syncSearchPath(env expand.Environ) *pathSnapshot {
 	cur := s.path.Load()
 	v := env.Get("PATH")
 	if !v.IsSet() || v.String() == cur.source {
-		return
+		return cur
 	}
 	val := v.String()
-	s.path.Store(&pathSnapshot{source: val, search: BuildSearchPath(val), suspicious: firstSuspiciousPathEntry(val)})
+	next := &pathSnapshot{source: val, search: BuildSearchPath(val), suspicious: firstSuspiciousPathEntry(val)}
+	s.path.Store(next)
+	return next
 }
 
 // suspiciousPathEntry 判断一个 PATH 条目是不是疑似 MSYS/POSIX 写法。
@@ -184,7 +187,7 @@ func suspiciousPathEntry(e string) bool {
 // firstSuspiciousPathEntry 返回 PATH 值里首个疑似 MSYS 写法的条目,没有则空串。
 // 按源串里原样返回,警告里点名给使用者看。
 func firstSuspiciousPathEntry(p string) string {
-	for _, e := range strings.Split(p, ";") {
+	for _, e := range winpath.Split(p) {
 		if suspiciousPathEntry(e) {
 			return e
 		}
@@ -357,19 +360,18 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 
 	// 先让搜索路径跟上会话里最新的 PATH 变量(细则见 syncSearchPath)。放在入口、
 	// 在下面所有读者之前:locate 判层、envList(③ 层子进程与 ② 层 pwsh 的 env)、
-	// which 的 WithSearchPath 吃的都是同一条 s.searchPath()。每条外部命令都过
-	// execHandler,所以同一条请求里 `export PATH="…;$PATH" && mytool` 立刻生效;
-	// ② 层命令(svc/reg/ps/sys)虽不查 PATH,但给 pwsh 的 env 出自 envList,也
-	// 由这一次调用一并覆盖 —— 不需要它们各自再过一遍。
-	s.syncSearchPath(hc.Env)
+	// which 的 WithSearchPath 都读这一份不可变快照。管道各段并发过 execHandler
+	// 时,后一段发布新 PATH 不能改变本段已观察到的搜索路径。
+	path := s.syncSearchPath(hc.Env)
+	searchPath := path.search
 
 	// 把会话的搜索路径交给 ① 层(目前只有 `which` 需要它)。
 	// 走 ctx 而不是改 Builtin 的形状 —— Registry 里只有一种形状是它的价值所在。
-	ctx = builtins.WithSearchPath(ctx, s.searchPath())
+	ctx = builtins.WithSearchPath(ctx, searchPath)
 
 	// locate 一次判定 + (裸名字)定位,(层, 绝对路径)一起带走 —— 判层与下面的
 	// runExternal 共享同一次 PATH 扫描,不再各扫一遍(见 locate 顶上的注释)。
-	lay, abs := locate(args[0], s.searchPath())
+	lay, abs := locate(args[0], searchPath)
 	switch lay {
 	case layerBuiltin:
 		if code := builtins.Registry[args[0]](ctx, hc.Dir, args[1:], hc.Stdout, hc.Stderr); code != 0 {
@@ -397,7 +399,7 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 		// 分支后行为零变化。代价是 shell 包硬编码了 "pwsh" 这个名字:将来 ② 层若有
 		// 新命令要读 env/dir,必须同步这里(两条注释互指)。
 		if args[0] == "pwsh" {
-			ctx = winmgmt.WithEnv(ctx, envList(hc.Env, s.searchPath()))
+			ctx = winmgmt.WithEnv(ctx, envList(hc.Env, searchPath))
 			// 引擎常驻,所以 cwd 也必须每条同步(与 env 同一个理由):它的 cwd 是 daemon
 			// 启动时继承的那个,不会跟着会话的 `cd` 走。
 			ctx = winmgmt.WithDir(ctx, hc.Dir)
@@ -414,7 +416,7 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 	// 而 Global Constraints 不允许改环境变量。
 	// locate 的结果(绝对路径 / 是否命中)一起带下去,runExternal 对裸名字
 	// 直接采用,不再对同一个 searchPath 扫第二遍。
-	return s.runExternal(ctx, args, hc, abs, lay == layerPath)
+	return s.runExternal(ctx, args, hc, abs, lay == layerPath, searchPath)
 }
 
 // callGuard 是所有简单命令在执行前都会经过的一道窄门。
@@ -552,7 +554,7 @@ func (s *Session) needsOurWhich(name string) bool {
 		return false
 	}
 	// 进程 PATH 里没有,但我们的搜索路径(Git Bash 的 usr\bin + 真 PATH)里有。
-	// 走 locate 单入口,与判层/执行共享同一次扫描(以及负缓存);对这里的判定
+	// 走 locate 单入口,与判层/执行共享同一次扫描;对这里的判定
 	// 语义无影响 —— locate 调的就是同一个 Which,miss 也照样答"不归我们管"。
 	if lay, _ := locate(name, s.searchPath()); lay == layerPath {
 		return true
@@ -837,7 +839,7 @@ func (t *tailBuffer) String() string {
 // 直接采用,不再对同一个 searchPath 扫第二遍 —— 这是判层与执行共享同一次扫描的
 // 接缝。路径写法忽略这两个值:locate 那边的 stat 基准是**进程 cwd**,这里要按
 // 会话 cwd 重新解析后再定位(就是下面这段)。
-func (s *Session) runExternal(ctx context.Context, args []string, hc interp.HandlerContext, preAbs string, preOK bool) error {
+func (s *Session) runExternal(ctx context.Context, args []string, hc interp.HandlerContext, preAbs string, preOK bool, searchPath string) error {
 	// args[0] 有三种形态:裸名字(sed)、自带路径的相对写法(./t.sh)、自带路径的
 	// 绝对写法(/c/x/y.sh、C:\x\y.exe)。Which 对"自带路径"直接 os.Stat,而那个 stat
 	// 的基准是**进程** cwd(daemon 启动时那个目录),**不是**会话 cwd(hc.Dir ——
@@ -856,9 +858,9 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 		if !filepath.IsAbs(target) {
 			target = filepath.Join(hc.Dir, target)
 		}
-		abs, ok = builtins.Which(target, s.searchPath())
+		abs, ok = builtins.Which(target, searchPath)
 	} else {
-		// 裸名字:locate 那一次扫描的结果直接带走(含负缓存判出的 miss)。
+		// 裸名字:locate 那一次扫描的结果直接带走。
 		abs, ok = preAbs, preOK
 	}
 	if !ok {
@@ -895,7 +897,7 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 			// Node 生态挡在门外。所以先试**翻译**:认出「垫片在调哪个 node 脚本」
 			// 就直接 exec 那个脚本,使用者传来的参数一个字节都不经过 cmd。
 			// 认不出来才保持原来的拒绝(不猜)。
-			if call, ok := resolveNodeShim(abs, s.searchPath()); ok {
+			if call, ok := resolveNodeShim(abs, searchPath); ok {
 				argv0 = call.Prog
 				leading = call.Args
 			} else if cmdShellFallbackEnabled(os.Getenv) {
@@ -964,7 +966,7 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 	cmd.Stdin = hc.Stdin
 	cmd.Stdout = hc.Stdout
 	cmd.Stderr = tail
-	cmd.Env = envList(hc.Env, s.searchPath())
+	cmd.Env = envList(hc.Env, searchPath)
 
 	err, cleanupErr := procjob.Run(ctx, cmd)
 	if cleanupErr != nil {
@@ -1145,6 +1147,10 @@ func (s *Session) Close() error {
 	s.engineClosed = true
 	// fd 表(fd 3+)里的句柄:见 third_party/mvdan-sh/WINBASH-PATCH.md §5。
 	s.runner.CloseExtraFds()
+	// fd 表里的 dup 可能引用当前 stdin;先归还它们,再收 stdin 槽。
+	s.releaseStdin()
+	releaseSessionBuffer(&s.outBuf)
+	releaseSessionBuffer(&s.errBuf)
 	if s.engine == nil {
 		return nil
 	}
@@ -1174,6 +1180,13 @@ func (s *Session) EngineStatus() string {
 
 // Dir 返回会话当前的工作目录。cd 之后它会跟着变。
 func (s *Session) Dir() string { return s.runner.Dir }
+
+// ChangeDir applies a trusted request-level working directory without running
+// user shell code. In particular, it cannot invoke a user-defined cd function
+// or fire EXIT traps as the old `Run("cd ...")` bridge did.
+func (s *Session) ChangeDir(ctx context.Context, path string) error {
+	return s.runner.ChangeDir(ctx, builtins.ResolveShellPath(s.Dir(), path))
+}
 
 // SetStdinBytes 让紧随其后的那次 Run 从 b 读取 stdin(b 为空即立即 EOF)。
 //
@@ -1292,6 +1305,19 @@ func (s *Session) closeStdin() {
 	s.stdin = f
 }
 
+// sessionBufferRetainLimit 是请求结束后允许保留的底层缓冲容量。小输出复用
+// 容量避免反复分配;超过阈值的输出在下一条请求前释放,不让一次长输出长期
+// 占着 daemon 会话的内存。
+const sessionBufferRetainLimit = 64 << 10
+
+func releaseSessionBuffer(b *bytes.Buffer) {
+	if b.Cap() > sessionBufferRetainLimit {
+		*b = bytes.Buffer{}
+		return
+	}
+	b.Reset()
+}
+
 // Run 执行一段脚本,返回 stdout、退出码和错误行。
 //
 // 退出码沿用 shell 惯例:0 成功,非零失败;语法解析失败返回 2。
@@ -1318,8 +1344,8 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 
 	s.jsonOut = jsonOut
 
-	s.outBuf.Reset()
-	s.errBuf.Reset()
+	releaseSessionBuffer(&s.outBuf)
+	releaseSessionBuffer(&s.errBuf)
 	s.stdout.Set(&s.outBuf)
 	s.stderr.Set(&s.errBuf)
 	defer func() {
@@ -1327,6 +1353,8 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 		s.stderr.Set(nil)
 		// stdin 只属于这一次 Run:关掉读端,句柄才不会在 daemon 长驻期间累积。
 		s.closeStdin()
+		releaseSessionBuffer(&s.outBuf)
+		releaseSessionBuffer(&s.errBuf)
 	}()
 
 	// 复用会话的 parser(见 Session.parser 的注释):mvdan 文档明确 Parse 可反复

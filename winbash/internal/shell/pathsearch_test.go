@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"winbash/internal/builtins"
+	"winbash/internal/winpath"
 )
 
 // 计划里的 4 个用例来自 plan Task 12,其中第一条的名称与断言按下面的理由改过;
@@ -95,5 +98,70 @@ func TestGitBashUsrBinCarriesTheConflictingTools(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(usrBin, name+".exe")); err != nil {
 			t.Skipf("%s 不在 %s 里,跳过(这台机器的 Git Bash 布局不同)", name, usrBin)
 		}
+	}
+}
+
+func useFakeGitBashUsrBin(t *testing.T) string {
+	t.Helper()
+	usrBin := filepath.Join(t.TempDir(), "usr", "bin")
+	if err := os.MkdirAll(usrBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(usrBin, "bash.exe"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := gitBashUsrBinProbe
+	t.Cleanup(func() { gitBashUsrBinProbe = old })
+	gitBashUsrBinProbe = &gitBashProbe{static: []string{usrBin}}
+	return usrBin
+}
+
+func TestBuildSearchPathPreservesQuotedSemicolonEntry(t *testing.T) {
+	usrBin := useFakeGitBashUsrBin(t)
+	in := `"C:\Tools;Dev";C:\Windows;;"C:\Tools;Dev\bin";"C:\Program Files\Git"`
+	got := BuildSearchPath(in)
+	parts := winpath.Split(got)
+	want := []string{usrBin, `C:\Tools;Dev`, `C:\Windows`, `C:\Tools;Dev\bin`, `C:\Program Files\Git`}
+	if len(parts) != len(want) {
+		t.Fatalf("BuildSearchPath(%q) = %q, split %q; want %q", in, got, parts, want)
+	}
+	for i := range want {
+		if i == 0 && !strings.EqualFold(filepath.Clean(parts[i]), filepath.Clean(want[i])) {
+			t.Fatalf("first entry = %q, want usr-bin %q", parts[i], want[i])
+		}
+		if i > 0 && parts[i] != want[i] {
+			t.Fatalf("entry %d = %q, want %q (all=%q)", i, parts[i], want[i], parts)
+		}
+	}
+	if !strings.Contains(got, `"C:\Tools;Dev"`) {
+		t.Fatalf("quoted semicolon boundary was lost: %q", got)
+	}
+}
+
+func TestWhichRespectsQuotedSemicolonPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "Tools;Dev")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	name := "wb-path-semicolon-probe"
+	exe := filepath.Join(dir, name+".EXE")
+	if err := os.WriteFile(exe, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	searchPath := `"` + dir + `";C:\wb-missing-dir`
+	if got, ok := builtins.Which(name, searchPath); !ok || !strings.EqualFold(filepath.Clean(got), filepath.Clean(exe)) {
+		t.Fatalf("Which(%q, %q) = (%q, %v), want %q", name, searchPath, got, ok, exe)
+	}
+	if hits := builtins.WhichAll(name, searchPath); len(hits) != 1 || !strings.EqualFold(filepath.Clean(hits[0]), filepath.Clean(exe)) {
+		t.Fatalf("WhichAll(%q, %q) = %q, want [%q]", name, searchPath, hits, exe)
+	}
+	if got, ok := whichOnPath(name+".EXE", searchPath); !ok || !strings.EqualFold(filepath.Clean(got), filepath.Clean(exe)) {
+		t.Fatalf("whichOnPath(%q, %q) = (%q, %v), want %q", name+".EXE", searchPath, got, ok, exe)
+	}
+}
+
+func TestFirstSuspiciousPathEntryIgnoresQuotedSemicolon(t *testing.T) {
+	if got := firstSuspiciousPathEntry(`"C:\Tools;Dev";C:\Windows;/tmp`); got != "/tmp" {
+		t.Fatalf("first suspicious entry = %q, want /tmp", got)
 	}
 }

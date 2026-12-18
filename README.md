@@ -50,7 +50,7 @@ Expand-Archive $zip.FullName -DestinationPath .\winbash-x64 -ErrorAction Stop
 .\winbash-x64\winbash.exe -c 'echo OK'
 ```
 
-包内 `VERSION.txt` 记录完整提交和 Go 版本。仍需自行安装所用命令依赖的 PowerShell 7 和 Git for Windows。
+包内 `VERSION.txt` 记录完整提交和 Go 版本。ZIP 条目按名称排序并固定为 1980-01-01 UTC 时间、Unix `0644` 权限，打包 Python 固定为 3.13.16；工作流会连续打包两次并比较 `.sha256`，同一提交与工具链应得到相同 ZIP SHA256。仍需自行安装所用命令依赖的 PowerShell 7 和 Git for Windows。
 这是有保存期限的 Actions 产物，不是正式 Release；没有可用产物时，维护者可在上述工作流点
 **Run workflow**，通过测试和 Git Bash 冒烟检查后才会生成下载包，不会自动打 tag 或发布。
 

@@ -129,6 +129,9 @@ func RunTimeout(endpoint, script, cwd string, jsonOut bool, timeout, idle time.D
 	for _, o := range opts {
 		o(&req)
 	}
+	if err := ipc.ValidateSessionName(req.Session); err != nil {
+		return ipc.Response{Exit: 2, Errors: []string{"client: " + err.Error()}}, nil
+	}
 	if req.Op == ipc.OpScriptBatch && (len(req.Args) != 0 || req.JSON) {
 		return ipc.Response{Exit: 2, Errors: []string{"client: --batch 不接受 --json 或位置参数"}}, nil
 	}

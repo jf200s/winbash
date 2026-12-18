@@ -234,6 +234,52 @@ func findProcessByPID(pid int) *os.Process {
 	return p
 }
 
+func TestRunCancellationErrorMatchesContext(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		makeCtx func() (context.Context, context.CancelFunc)
+		want    error
+	}{
+		{
+			name: "canceled",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithCancel(context.Background())
+			},
+			want: context.Canceled,
+		},
+		{
+			name: "deadline",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 200*time.Millisecond)
+			},
+			want: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := tc.makeCtx()
+			defer cancel()
+			j := &testJob{assigned: make(chan struct{})}
+			cmd := fixture(ctx, "hold")
+			go func() {
+				select {
+				case <-j.assigned:
+					if tc.want == context.Canceled {
+						cancel()
+					}
+				case <-ctx.Done():
+				}
+			}()
+			err, diag := run(ctx, cmd, func() (processJob, error) { return j, nil })
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err=%v; errors.Is(%v) = false", err, tc.want)
+			}
+			if diag != nil {
+				t.Fatalf("diag=%v, want nil", diag)
+			}
+		})
+	}
+}
+
 func TestStartFailureReleasesJob(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

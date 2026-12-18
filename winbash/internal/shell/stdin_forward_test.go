@@ -329,3 +329,45 @@ func TestStdinPipeDoesNotLeakHandles(t *testing.T) {
 		t.Fatalf("stdin 句柄疑似泄漏：N=%d delta=%d", n, d)
 	}
 }
+
+func TestSessionCloseReleasesFinalStdin(t *testing.T) {
+	s := NewSession()
+	if _, exit, errs := s.Run(context.Background(), ":", false); exit != 0 {
+		t.Fatalf("setup Run failed: exit=%d errs=%v", exit, errs)
+	}
+	f := s.stdin
+	if f == nil {
+		t.Fatal("Run did not install the expected NUL stdin slot")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if s.stdin != nil || s.stdinW != nil {
+		t.Fatal("Close left stdin handles attached to the session")
+	}
+	if _, err := f.Stat(); err == nil {
+		t.Fatal("Close left the final NUL handle open")
+	}
+}
+
+func TestSessionReleasesLargeOutputBuffers(t *testing.T) {
+	s := NewSession()
+	defer s.Close()
+	big := strings.Repeat("x", sessionBufferRetainLimit+1)
+	out, exit, errs := s.Run(context.Background(), "echo "+big, false)
+	if exit != 0 || len(out) != len(big)+1 {
+		t.Fatalf("large output run failed: exit=%d out=%d errs=%v", exit, len(out), errs)
+	}
+	_, exit, errs = s.Run(context.Background(), "echo "+big+" >&2", false)
+	if exit != 0 {
+		t.Fatalf("large stderr run failed: exit=%d errs=%v", exit, errs)
+	}
+	if s.outBuf.Cap() > sessionBufferRetainLimit || s.errBuf.Cap() > sessionBufferRetainLimit {
+		t.Fatalf("large buffers retained after requests: outCap=%d errCap=%d limit=%d",
+			s.outBuf.Cap(), s.errBuf.Cap(), sessionBufferRetainLimit)
+	}
+	out, exit, errs = s.Run(context.Background(), "echo ok", false)
+	if exit != 0 || strings.TrimSpace(out) != "ok" {
+		t.Fatalf("short follow-up failed: exit=%d out=%q errs=%v", exit, out, errs)
+	}
+}

@@ -5,7 +5,7 @@ package shell
 //
 // 每条测试对应方案里的一条钉子:
 //   - 原复现(审计里 127 的那条)转绿          → TestSessionExportPATHMakesNewToolRunnable
-//   - 负缓存不挡新 PATH(键 = searchPath 串)  → TestSessionExportPATHInvalidatesNegativeCache
+//   - 新 PATH 下能看到新安装工具                → TestSessionExportPATHFindsToolInstalledAfterMiss
 //   - 子进程 env 拿到新 searchPath(usr\bin 前置)→ TestSessionExportPATHReachesChildEnv
 //   - unset PATH 的保守行为                    → TestSessionUnsetPATHKeepsSearchPathUsable
 //   - export 收紧后 usr\bin 仍然可定位          → TestSessionExportPATHStillFindsGitBashTools
@@ -71,25 +71,25 @@ func TestSessionExportPATHMakesNewToolRunnable(t *testing.T) {
 	}
 }
 
-// 负缓存(locate.go 的 locateMisses)键 = 完整 searchPath 串:PATH 一变、searchPath
-// 重派生,键就换了 —— 旧键里记过的 miss 不能挡住新 PATH 下的定位。
-func TestSessionExportPATHInvalidatesNegativeCache(t *testing.T) {
+// 每次定位都按当前 searchPath 重新扫描,不做跨请求负缓存:PATH 变化后
+// 新目录里的工具立即可见,旧 PATH 下的 miss 不能挡住新 PATH 的定位。
+func TestSessionExportPATHFindsToolInstalledAfterMiss(t *testing.T) {
 	bindir := filepath.Join(t.TempDir(), "bin")
 	s := NewSession()
 	defer s.Close()
 
-	// 第一步:同名工具还不存在,miss 记进负缓存(旧 searchPath 的键),判 ④ → 127。
+	// 第一步:同名工具还不存在,判 ④ → 127。
 	_, exit, _ := s.Run(context.Background(), "wb-negcache-probe-tool", false)
 	if exit != 127 {
 		t.Fatalf("首跑应当 127(④ 层),got %d", exit)
 	}
 
-	// 第二步:工具出现 + export 新目录。若负缓存仍按旧键挡路,这里还是 127。
+	// 第二步:工具出现 + export 新目录。
 	writeProbeTool(t, bindir, "wb-negcache-probe-tool", "negcache-probe-ok")
 	out, exit, errs := s.Run(context.Background(),
 		fmt.Sprintf(`export PATH="%s;$PATH" && wb-negcache-probe-tool`, bindir), false)
 	if exit != 0 {
-		t.Fatalf("export 新目录后仍被判 ④(负缓存挡住了新 PATH): exit=%d out=%q errs=%v", exit, out, errs)
+		t.Fatalf("export 新目录后仍被判 ④: exit=%d out=%q errs=%v", exit, out, errs)
 	}
 	if !strings.Contains(out, "negcache-probe-ok") {
 		t.Fatalf("输出不对: %q", out)
@@ -240,6 +240,113 @@ func TestSyncSearchPathOnlyRebuildsOnRealChange(t *testing.T) {
 	}
 	if !strings.HasSuffix(after.search, "C:/wb-sync-probe-dir") {
 		t.Fatalf("重派生结果不含新目录: %q", after.search)
+	}
+}
+
+// 每个 handler 必须持有它观察到的那份不可变快照;即使另一管道段随后发布了
+// 新 PATH,本段用 PATH=A 定位后也不能按 PATH=B 装配子进程环境。
+func TestSyncSearchPathReturnsStablePerCommandSnapshot(t *testing.T) {
+	s := NewSession()
+	defer s.Close()
+	first := s.syncSearchPath(expand.ListEnviron("PATH=C:/wb-path-a"))
+	second := s.syncSearchPath(expand.ListEnviron("PATH=C:/wb-path-b"))
+	if first == nil || second == nil || first == second || first.search == second.search {
+		t.Fatalf("PATH updates must publish distinct snapshots: first=%+v second=%+v", first, second)
+	}
+	if first.search == s.searchPath() {
+		t.Fatalf("the earlier command snapshot was mutated after a later PATH update: first=%q current=%q", first.search, s.searchPath())
+	}
+}
+
+// TestPipeProbeHelper 是被下面管道回归拉起的测试二进制入口:收到环境变量时
+// 打印自己的可执行文件路径与收到的 PATH 后立刻退出,不输出测试框架的 PASS 行。
+func TestPipeProbeHelper(t *testing.T) {
+	mode := os.Getenv("WB_PIPE_PROBE_HELPER")
+	if mode == "" {
+		return
+	}
+	exe, _ := os.Executable()
+	fmt.Printf("PROBE|%s|%s|%s|%s\n", mode, os.Args[0], exe, os.Getenv("PATH"))
+	os.Exit(0)
+}
+
+// 管道两段并发执行,各自带不同的 PATH 前缀。每段都必须按自己的快照定位并装配
+// 子进程环境,不能出现「在 A 找到可执行文件、却拿到 B 的 PATH」的交叉配对。
+func TestPipelineSegmentsKeepOwnPathSnapshot(t *testing.T) {
+	if gitBashUsrBin() == "" {
+		t.Skip("Git Bash 不在标准位置,跳过外部工具管道用例")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfBytes, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatalf("read test binary: %v", err)
+	}
+	makeDir := func(mode string) string {
+		dir := filepath.Join(t.TempDir(), "bin-"+mode)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(dir, "wb-pipe-probe.exe")
+		if err := os.WriteFile(dst, selfBytes, 0o755); err != nil {
+			t.Fatalf("write test binary helper: %v", err)
+		}
+		return dir
+	}
+	dirA := makeDir("A")
+	dirB := makeDir("B")
+	pathA := filepath.ToSlash(dirA)
+	pathB := filepath.ToSlash(dirB)
+	outA := filepath.ToSlash(filepath.Join(t.TempDir(), "a.txt"))
+	script := fmt.Sprintf(`WB_PIPE_PROBE_HELPER=A PATH="%s;$PATH" wb-pipe-probe -test.run=TestPipeProbeHelper > "%s" | `+
+		`WB_PIPE_PROBE_HELPER=B PATH="%s;$PATH" wb-pipe-probe -test.run=TestPipeProbeHelper`, pathA, outA, pathB)
+
+	s := NewSession()
+	defer s.Close()
+	for round := 0; round < 5; round++ {
+		_ = os.Remove(outA)
+		out, exit, errsOut := s.Run(context.Background(), script, false)
+		if exit != 0 {
+			t.Fatalf("round %d: pipeline failed: exit=%d errs=%v out=%q", round, exit, errsOut, out)
+		}
+		if b, err := os.ReadFile(outA); err == nil {
+			out += string(b)
+		}
+		var sawA, sawB bool
+		for _, line := range nonEmptyLines(out) {
+			parts := strings.Split(line, "|")
+			if len(parts) < 5 || parts[0] != "PROBE" {
+				continue
+			}
+			mode, args0, exe, gotPath := parts[1], parts[2], parts[3], strings.Join(parts[4:], "|")
+			wantDir := strings.ToLower(filepath.ToSlash(dirA))
+			if mode == "B" {
+				wantDir = strings.ToLower(filepath.ToSlash(dirB))
+			}
+			if mode == "A" {
+				sawA = true
+			} else if mode == "B" {
+				sawB = true
+			}
+			combined := strings.ToLower(filepath.ToSlash(args0 + "|" + exe + "|" + gotPath))
+			if !strings.Contains(combined, wantDir) {
+				t.Fatalf("round %d: segment %s paired with wrong PATH/executable: %q", round, mode, line)
+			}
+			for other, otherDir := range map[string]string{"A": pathA, "B": pathB} {
+				if other == mode {
+					continue
+				}
+				if strings.Contains(strings.ToLower(filepath.ToSlash(gotPath)), strings.ToLower(otherDir)) &&
+					!strings.Contains(strings.ToLower(filepath.ToSlash(gotPath)), wantDir) {
+					t.Fatalf("round %d: segment %s received %s's PATH: %q", round, mode, other, line)
+				}
+			}
+		}
+		if !sawA || !sawB {
+			t.Fatalf("round %d: missing probe output: A=%v B=%v out=%q", round, sawA, sawB, out)
+		}
 	}
 }
 
