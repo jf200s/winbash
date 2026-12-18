@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -291,13 +292,13 @@ func TestSessionEnvVarDoesNotTriggerUsageErrors(t *testing.T) {
 // 很快返回 1 —— 用例照样红,不会假绿,也不会挂住一个前台 daemon。
 func TestDetachUsageGuards(t *testing.T) {
 	combos := [][]string{
-		{"--detach"},                                                          // 裸 --detach:没有脚本
-		{"--detach", "ls", "-l"},                                              // 位置参数不算:脚本文本得写在 -c 后
+		{"--detach"},             // 裸 --detach:没有脚本
+		{"--detach", "ls", "-l"}, // 位置参数不算:脚本文本得写在 -c 后
 		{"--detach", "--serve", "--endpoint", t.TempDir()},                    // 管理开关同给(目录当端点:守卫退化也秒失败)
 		{"--detach", "--stop", "--endpoint", tmpEndpoint(t)},                  // 同上
 		{"--detach", "--status", "--endpoint", tmpEndpoint(t)},                // 同上
 		{"--detach", "-c", "echo hi", "--stop", "--endpoint", tmpEndpoint(t)}, // -c 与管理开关同给(既有守卫,也要继续拦)
-		{"--detach", "-c", ""},                                                // 空脚本:不让它变成"父进程报成功、日志里报用法错误"
+		{"--detach", "-c", ""}, // 空脚本:不让它变成"父进程报成功、日志里报用法错误"
 	}
 	for _, c := range combos {
 		code, out, errOut := runCLI(t, c...)
@@ -616,5 +617,138 @@ func TestServeFailsFastOnBadEndpoint(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "serve") {
 		t.Fatalf("stderr 该点名 serve: %q", errOut)
+	}
+}
+
+type captureFailWriter struct {
+	buf   bytes.Buffer
+	short bool
+}
+
+func (w *captureFailWriter) Write(p []byte) (int, error) {
+	w.buf.Write(p)
+	if w.short {
+		return len(p) / 2, nil
+	}
+	return 0, os.ErrClosed
+}
+
+func TestOutputWriteFailuresChangeResult(t *testing.T) {
+	ep := tmpEndpoint(t)
+	startDaemon(t, ep)
+	t.Cleanup(func() { _, _, _ = runCLI(t, "--stop", "--endpoint", ep) })
+
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		short      bool
+		prepare    func(t *testing.T)
+		wantMarker string
+	}{
+		{"normal-short", []string{"--endpoint", ep, "-c", "echo hello"}, true, nil, "输出未写完"},
+		{"normal-error", []string{"--endpoint", ep, "-c", "echo hello"}, false, nil, "输出未写完"},
+		{"normal-nonzero-preserved", []string{"--endpoint", ep, "-c", "echo hello; exit 7"}, true, nil, "输出未写完"},
+		{"json", []string{"--endpoint", ep, "--json", "-c", "sys os"}, true, nil, "输出未写完"},
+		{"json-error", []string{"--endpoint", ep, "--json", "-c", "sys os"}, false, nil, "输出未写完"},
+		{"json-batch", []string{"--endpoint", ep, "--json-batch", "-c", "sys os"}, false, nil, "--json-batch 输出未写完"},
+		{"batch", []string{"--endpoint", ep, "--batch"}, true, func(t *testing.T) {
+			f, err := os.CreateTemp(t.TempDir(), "batch-in-*.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(`["echo batch"]`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.Seek(0, 0); err != nil {
+				t.Fatal(err)
+			}
+			old := os.Stdin
+			os.Stdin = f
+			t.Cleanup(func() {
+				os.Stdin = old
+				_ = f.Close()
+			})
+		}, "--batch 输出未写完"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.prepare != nil {
+				tc.prepare(t)
+			}
+			var stderr bytes.Buffer
+			w := &captureFailWriter{short: tc.short}
+			code := run(tc.args, w, &stderr)
+			want := 1
+			if tc.name == "normal-nonzero-preserved" {
+				want = 7
+			}
+			if code != want || !strings.Contains(stderr.String(), tc.wantMarker) {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, want, stderr.String())
+			}
+		})
+	}
+
+	var stderr bytes.Buffer
+	w := &captureFailWriter{short: true}
+	if code := run([]string{"--endpoint", ep, "--status"}, w, &stderr); code != 1 || !strings.Contains(stderr.String(), "输出未写完") {
+		t.Fatalf("status: exit=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestDetachOutputWriteFailureReportsStartedProcess(t *testing.T) {
+	for _, jsonOut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("json=%t", jsonOut), func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("TMP", dir)
+			t.Setenv("TEMP", dir)
+			args := []string{"--endpoint", filepath.Join(dir, "unused.port"), "--detach", "-c", "echo hi"}
+			if jsonOut {
+				args = append(args, "--json")
+			}
+			var stderr bytes.Buffer
+			w := &captureFailWriter{short: true}
+			code := run(args, w, &stderr)
+			if code != 1 || !strings.Contains(stderr.String(), "输出未写完") ||
+				!strings.Contains(stderr.String(), "子进程已启动") || !strings.Contains(stderr.String(), "pid=") {
+				t.Fatalf("exit=%d stderr=%q captured=%q", code, stderr.String(), w.buf.String())
+			}
+			var logPath string
+			if jsonOut {
+				var report struct {
+					PID int    `json:"pid"`
+					Log string `json:"log"`
+				}
+				if err := json.Unmarshal(w.buf.Bytes(), &report); err != nil {
+					t.Fatalf("report JSON invalid: %v (%q)", err, w.buf.String())
+				}
+				if report.PID <= 0 || report.Log == "" {
+					t.Fatalf("report missing pid/log: %+v", report)
+				}
+				waitForProcessGone(t, report.PID)
+				logPath = report.Log
+			} else {
+				var pid int
+				if _, err := fmt.Sscanf(w.buf.String(), "winbash: 已脱离启动,pid=%d", &pid); err != nil || pid <= 0 {
+					t.Fatalf("parse pid: %v (%q)", err, w.buf.String())
+				}
+				waitForProcessGone(t, pid)
+				logPath = detachLogPath(t, w.buf.String())
+			}
+			if fi, err := os.Stat(logPath); err != nil || !fi.Mode().IsRegular() {
+				t.Fatalf("log %q should exist: %v", logPath, err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logs := 0
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), "winbash-detach-") && strings.HasSuffix(e.Name(), ".log") {
+					logs++
+				}
+			}
+			if logs != 1 {
+				t.Fatalf("detach should start once and create one log, got %d", logs)
+			}
+		})
 	}
 }
