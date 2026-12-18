@@ -1146,6 +1146,10 @@ func (s *Session) Close() error {
 	s.engineClosed = true
 	// fd 表(fd 3+)里的句柄:见 third_party/mvdan-sh/WINBASH-PATCH.md §5。
 	s.runner.CloseExtraFds()
+	// fd 表里的 dup 可能引用当前 stdin;先归还它们,再收 stdin 槽。
+	s.releaseStdin()
+	releaseSessionBuffer(&s.outBuf)
+	releaseSessionBuffer(&s.errBuf)
 	if s.engine == nil {
 		return nil
 	}
@@ -1293,6 +1297,19 @@ func (s *Session) closeStdin() {
 	s.stdin = f
 }
 
+// sessionBufferRetainLimit 是请求结束后允许保留的底层缓冲容量。小输出复用
+// 容量避免反复分配;超过阈值的输出在下一条请求前释放,不让一次长输出长期
+// 占着 daemon 会话的内存。
+const sessionBufferRetainLimit = 64 << 10
+
+func releaseSessionBuffer(b *bytes.Buffer) {
+	if b.Cap() > sessionBufferRetainLimit {
+		*b = bytes.Buffer{}
+		return
+	}
+	b.Reset()
+}
+
 // Run 执行一段脚本,返回 stdout、退出码和错误行。
 //
 // 退出码沿用 shell 惯例:0 成功,非零失败;语法解析失败返回 2。
@@ -1319,8 +1336,8 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 
 	s.jsonOut = jsonOut
 
-	s.outBuf.Reset()
-	s.errBuf.Reset()
+	releaseSessionBuffer(&s.outBuf)
+	releaseSessionBuffer(&s.errBuf)
 	s.stdout.Set(&s.outBuf)
 	s.stderr.Set(&s.errBuf)
 	defer func() {
@@ -1328,6 +1345,8 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 		s.stderr.Set(nil)
 		// stdin 只属于这一次 Run:关掉读端,句柄才不会在 daemon 长驻期间累积。
 		s.closeStdin()
+		releaseSessionBuffer(&s.outBuf)
+		releaseSessionBuffer(&s.errBuf)
 	}()
 
 	// 复用会话的 parser(见 Session.parser 的注释):mvdan 文档明确 Parse 可反复
