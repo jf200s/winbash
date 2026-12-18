@@ -225,20 +225,48 @@ func WriteMessage(w io.Writer, payload []byte) error {
 	}
 	var hdr [4]byte
 	binary.LittleEndian.PutUint32(hdr[:], uint32(len(payload)))
-	if _, err := w.Write(hdr[:]); err != nil {
+	if err := writeFull(w, hdr[:]); err != nil {
 		return err
 	}
-	_, err := w.Write(payload)
-	return err
+	return writeFull(w, payload)
 }
 
-// ReadMessage 读出一个完整的帧。长度 <=0 或超过上限都返回 error。
-func ReadMessage(r io.Reader) ([]byte, error) {
+// writeFull 写完整个切片。io.Writer 允许返回 n < len(p) 且 err == nil,
+// 单次 Write 会把帧头或 payload 截短、让对端在错误的长度上解析后续字节；
+// 这里补写直到完成或报错。
+func writeFull(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if n < 0 || n > len(p) {
+			return fmt.Errorf("ipc: invalid write count %d", n)
+		}
+		p = p[n:]
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+// ReadFrameHeader 只读并校验 4 字节长度头,不分配 payload。
+// 服务端据此在分配大缓冲前做准入判断。
+func ReadFrameHeader(r io.Reader) (uint32, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, err
+		return 0, err
 	}
 	n := binary.LittleEndian.Uint32(hdr[:])
+	if n == 0 || n > maxMessageBytes {
+		return 0, fmt.Errorf("ipc: bad frame length %d", n)
+	}
+	return n, nil
+}
+
+// ReadFramePayload 在读头校验通过后按 n 读取 payload。
+func ReadFramePayload(r io.Reader, n uint32) ([]byte, error) {
 	if n == 0 || n > maxMessageBytes {
 		return nil, fmt.Errorf("ipc: bad frame length %d", n)
 	}
@@ -247,6 +275,15 @@ func ReadMessage(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// ReadMessage 读出一个完整的帧。长度 <=0 或超过上限都返回 error。
+func ReadMessage(r io.Reader) ([]byte, error) {
+	n, err := ReadFrameHeader(r)
+	if err != nil {
+		return nil, err
+	}
+	return ReadFramePayload(r, n)
 }
 
 // Encode 把请求序列化成 JSON。
