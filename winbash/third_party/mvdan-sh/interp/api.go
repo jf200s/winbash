@@ -380,6 +380,44 @@ func Dir(path string) RunnerOption {
 	}
 }
 
+// ChangeDir updates the runner's working directory without evaluating a shell
+// command. It performs the same existence, directory, and execute-access
+// checks as the cd builtin and keeps PWD/OLDPWD in sync, but deliberately does
+// not run aliases, functions, traps, or user-defined cd implementations.
+// Callers which need to apply a trusted request-level working directory should
+// use this method instead of Runner.Run("cd ...").
+func (r *Runner) ChangeDir(ctx context.Context, path string) error {
+	if !r.didReset {
+		r.Reset()
+	}
+	if path == "" {
+		return errors.New("cd: null directory")
+	}
+	apath := r.absPath(path)
+	info, err := r.stat(ctx, apath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("cd: %s: Permission denied", path)
+		}
+		return fmt.Errorf("cd: %s: No such file or directory", path)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("cd: %s: Not a directory", path)
+	}
+	if err := r.access(ctx, apath, AccessExec); err != nil {
+		return fmt.Errorf("cd: %s: Permission denied", path)
+	}
+	old := r.envGet("PWD")
+	if err := r.setVarErr("OLDPWD", expand.Variable{Set: true, Kind: expand.String, Str: old}); err != nil {
+		return err
+	}
+	if err := r.setVarErr("PWD", expand.Variable{Set: true, Kind: expand.String, Str: apath}); err != nil {
+		return err
+	}
+	r.Dir = apath
+	return nil
+}
+
 // Interactive configures the interpreter to behave like an interactive shell,
 // akin to Bash. Currently, this only enables the expansion of aliases,
 // but later on it should also change other behavior.

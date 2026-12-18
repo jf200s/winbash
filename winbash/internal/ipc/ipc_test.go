@@ -2,8 +2,10 @@ package ipc
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 )
@@ -87,5 +89,114 @@ func TestWriteMessageReportsOversizeAsSentinel(t *testing.T) {
 	// 失败时一个字节都不该写出去 —— 否则对端会看到半帧。
 	if buf.Len() != 0 {
 		t.Fatalf("超长帧不该写出任何字节, got %d", buf.Len())
+	}
+}
+
+// shortSuccessWriter 每次最多写 step 字节并返回 nil error，模拟 io.Writer 允许的短写成功。
+type shortSuccessWriter struct {
+	buf  bytes.Buffer
+	step int
+}
+
+func (w *shortSuccessWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.step > 0 && len(p) > w.step {
+		p = p[:w.step]
+	}
+	return w.buf.Write(p)
+}
+
+func TestWriteMessageCompletesShortSuccessfulWrites(t *testing.T) {
+	payload := []byte(`{"script":"echo hi"}`)
+	for _, step := range []int{1, 3} {
+		w := &shortSuccessWriter{step: step}
+		if err := WriteMessage(w, payload); err != nil {
+			t.Fatalf("step=%d: %v", step, err)
+		}
+		got, err := ReadMessage(&w.buf)
+		if err != nil {
+			t.Fatalf("step=%d: 读取失败: %v", step, err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("step=%d: got %q want %q", step, got, payload)
+		}
+	}
+}
+
+type zeroProgressWriter struct{}
+
+func (zeroProgressWriter) Write([]byte) (int, error) { return 0, nil }
+
+func TestWriteMessageRejectsZeroProgress(t *testing.T) {
+	if err := WriteMessage(zeroProgressWriter{}, []byte("x")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("应返回 io.ErrShortWrite, got %v", err)
+	}
+}
+
+type badCountWriter struct{}
+
+func (badCountWriter) Write(p []byte) (int, error) { return len(p) + 1, nil }
+
+func TestWriteMessageRejectsInvalidWriteCount(t *testing.T) {
+	if err := WriteMessage(badCountWriter{}, []byte("x")); err == nil {
+		t.Fatal("非法写入计数必须报错")
+	}
+}
+
+type errorAfterPartialWriter struct{ err error }
+
+func (w errorAfterPartialWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return 1, w.err
+}
+
+func TestWriteMessagePreservesWriteError(t *testing.T) {
+	sentinel := errors.New("boom")
+	err := WriteMessage(errorAfterPartialWriter{err: sentinel}, []byte("abc"))
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("应保留底层写错误, got %v", err)
+	}
+}
+
+func TestReadFrameHeaderAndPayloadAreSeparatelyBounded(t *testing.T) {
+	payload := []byte("hello")
+	var buf bytes.Buffer
+	if err := WriteMessage(&buf, payload); err != nil {
+		t.Fatal(err)
+	}
+	n, err := ReadFrameHeader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != uint32(len(payload)) {
+		t.Fatalf("header length=%d want %d", n, len(payload))
+	}
+	if buf.Len() != len(payload) {
+		t.Fatalf("ReadFrameHeader 不应消费 payload, 剩余 %d 字节", buf.Len())
+	}
+	got, err := ReadFramePayload(&buf, n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("got %q want %q", got, payload)
+	}
+}
+
+func TestReadFrameHeaderRejectsOversizeBeforeAllocation(t *testing.T) {
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], maxMessageBytes+1)
+	if _, err := ReadFrameHeader(bytes.NewReader(hdr[:])); err == nil {
+		t.Fatal("超限帧头必须被拒绝")
+	}
+	if _, err := ReadFramePayload(bytes.NewReader(nil), 0); err == nil {
+		t.Fatal("零长度 payload 必须被拒绝")
+	}
+	if _, err := ReadFramePayload(bytes.NewReader(nil), maxMessageBytes+1); err == nil {
+		t.Fatal("超限 payload 必须被拒绝")
 	}
 }
