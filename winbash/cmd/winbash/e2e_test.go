@@ -1516,3 +1516,38 @@ func TestKillDash9ForceKillsConsoleProcess(t *testing.T) {
 	}
 	waitForProcessGone(t, pid)
 }
+
+func TestDetachNormalizedArgsMatchDirect(t *testing.T) {
+	exe := buildWinbash(t)
+	endpoint := benchEndpoint(t)
+	t.Cleanup(func() { stopAndWait(t, exe, endpoint) })
+	if out, code := runWinbash(t, exe, endpoint, "-c", "echo warm"); code != 0 {
+		t.Fatalf("预热失败 exit=%d out=%q", code, out)
+	}
+
+	script := `printf 'ARGS:%s|%s|%s\n' "$0" "$1" "$2"`
+	args := []string{"-c", script, "--", "arg0", "-dash", "a b"}
+	direct, code := runWinbash(t, exe, endpoint, args...)
+	if code != 0 || !strings.Contains(direct, "ARGS:arg0|-dash|a b") {
+		t.Fatalf("direct positional failed: exit=%d out=%q", code, direct)
+	}
+	out, code := runWinbash(t, exe, endpoint, append([]string{"--detach", "--wait"}, args...)...)
+	if code != 0 {
+		t.Fatalf("detach --wait failed: exit=%d out=%q", code, out)
+	}
+	logPath := detachLogPath(t, out)
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read detach log: %v", err)
+	}
+	if !strings.Contains(string(data), "ARGS:arg0|-dash|a b") {
+		t.Fatalf("detach positional mismatch: log=%q", string(data))
+	}
+
+	if out, code := runWinbash(t, exe, endpoint, "--detach", "--wait", "--fresh=false", "--session", "issue45det", "-c", "F45DET=ok"); code != 0 {
+		t.Fatalf("detach fresh=false failed: exit=%d out=%q", code, out)
+	}
+	if out, code := runWinbash(t, exe, endpoint, "--session", "issue45det", "-c", `echo "$F45DET"`); code != 0 || strings.TrimSpace(out) != "ok" {
+		t.Fatalf("detach fresh=false did not keep session: exit=%d out=%q", code, out)
+	}
+}
