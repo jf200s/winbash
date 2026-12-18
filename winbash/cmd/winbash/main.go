@@ -312,7 +312,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "winbash:", err)
 			return 1
 		}
-		fmt.Fprint(stdout, out)
+		if err := writeOutput(stdout, "--status", []byte(out), stderr); err != nil {
+			return 1
+		}
 		return 0
 	}
 
@@ -401,19 +403,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	// 直接写字节,不走 string —— 保证二进制输出不被改写。
 	if len(resp.Out) > 0 {
-		n, err := stdout.Write(resp.Out)
-		if (*batch || *jsonBatch) && (err != nil || n < len(resp.Out)) {
-			if err == nil {
-				err = io.ErrShortWrite
-			}
-			mode := "--json-batch"
-			if *batch {
-				mode = "--batch"
-			}
-			fmt.Fprintln(stderr, "winbash:", mode, "输出未写完:", err)
-			if resp.Exit == 0 {
-				resp.Exit = 1
-			}
+		mode := ""
+		if *batch {
+			mode = "--batch"
+		} else if *jsonBatch {
+			mode = "--json-batch"
+		}
+		if writeOutput(stdout, mode, resp.Out, stderr) != nil && resp.Exit == 0 {
+			resp.Exit = 1
 		}
 	}
 	for _, e := range resp.Errors {
@@ -505,8 +502,10 @@ func detachRun(script string, positional []string, explicit map[string]bool,
 		return 1
 	}
 	pid := cmd.Process.Pid
+	var reportErr error
 	if !jsonOut {
-		fmt.Fprintf(stdout, "winbash: 已脱离启动,pid=%d,日志: %s\n", pid, logFile.Name())
+		line := fmt.Sprintf("winbash: 已脱离启动,pid=%d,日志: %s\n", pid, logFile.Name())
+		reportErr = writeOutput(stdout, "--detach", []byte(line), stderr)
 	}
 
 	var code int
@@ -546,9 +545,39 @@ func detachRun(script string, positional []string, explicit map[string]bool,
 		if wait {
 			report.Exit = &code
 		}
-		_ = json.NewEncoder(stdout).Encode(report)
+		data, err := json.Marshal(report)
+		if err != nil {
+			fmt.Fprintln(stderr, "winbash: --detach 编码报告失败:", err)
+			reportErr = err
+		} else if err := writeOutput(stdout, "--detach", append(data, '\n'), stderr); err != nil {
+			reportErr = err
+		}
+	}
+	if reportErr != nil {
+		fmt.Fprintf(stderr, "winbash: --detach 子进程已启动，pid=%d，日志: %s\n", pid, logFile.Name())
+		if code == 0 {
+			code = 1
+		}
 	}
 	return code
+}
+
+func writeOutput(w io.Writer, label string, p []byte, stderr io.Writer) error {
+	if len(p) == 0 {
+		return nil
+	}
+	n, err := w.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		if label == "" {
+			fmt.Fprintln(stderr, "winbash: 输出未写完:", err)
+		} else {
+			fmt.Fprintln(stderr, "winbash:", label, "输出未写完:", err)
+		}
+	}
+	return err
 }
 
 // pruneDetachLogs 清掉 dir 下**本工具自己命名**的旧 --detach 日志,只留 mtime 最新的
