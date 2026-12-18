@@ -178,15 +178,21 @@ while ($true) {
         # 后者对**单元素**数组会退化成对象([{...}] → {...}),调用方拿到的形状
         # 会随数据条数变化 —— 那正是「值保证」要消灭的东西。
         # 逐项还有个附带好处:一个坏元素不会带走其余好元素(与 output.JSONArray 同一理念)。
+        # 只收集 winbash 内部 ConvertTo-Json 的警告：超过深度上限时它会把对象
+        # 折成字符串却仍返回数据，必须明确失败，而不是静默交出错误值。
+        $__wb_jsonWarnings = @()
         if ($null -ne $__wb_out) {
             if ($__wb_out -is [System.Array]) {
                 $__wb_items = @($__wb_out) | ForEach-Object {
-                    if ($null -eq $_) { 'null' } else { $_ | ConvertTo-Json -Depth 10 -Compress }
+                    if ($null -eq $_) { 'null' } else { $_ | ConvertTo-Json -Depth 10 -Compress -WarningAction SilentlyContinue -WarningVariable +__wb_jsonWarnings }
                 }
                 $__wb_text = '[' + ($__wb_items -join ',') + ']'
             } else {
-                $__wb_text = $__wb_out | ConvertTo-Json -Depth 10 -Compress
+                $__wb_text = $__wb_out | ConvertTo-Json -Depth 10 -Compress -WarningAction SilentlyContinue -WarningVariable +__wb_jsonWarnings
             }
+        }
+        if ($__wb_jsonWarnings.Count -gt 0) {
+            $__wb_errors += "JSON 序列化超过深度上限 10（结果会被截断），值不可靠: $($__wb_jsonWarnings[0])"
         }
 
         $__wb_sw.Stop()
