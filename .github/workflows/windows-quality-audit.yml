@@ -34,6 +34,32 @@ jobs:
           go tool cover -func=quality-audit/coverage.tmp > quality-audit/coverage-summary.tmp
           mv quality-audit/coverage.tmp quality-audit/coverage.out
           mv quality-audit/coverage-summary.tmp quality-audit/coverage-summary.txt
+      - name: Collect subprocess coverage from instrumented real smoke
+        run: |
+          COV_DIR="$(cygpath -m "$PWD/quality-audit/subprocess-cover")"
+          mkdir -p "$COV_DIR"
+          go build -cover -coverpkg=./... -o winbash.exe ./cmd/winbash
+          GOCOVERDIR="$COV_DIR" bash ./smoke-gitbash.sh | tee quality-audit/smoke-instrumented.txt
+          # smoke cleanup 的 --stop 会异步收尾 daemon；等进程完全退出再收集 GOCOVERDIR。
+          powershell -NoProfile -Command '$deadline = (Get-Date).AddSeconds(30); while ((Get-Process -Name winbash -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Milliseconds 500 }; if (Get-Process -Name winbash -ErrorAction SilentlyContinue) { Write-Error "winbash.exe 在 30s 内未退出，子进程覆盖率可能不完整"; exit 1 }'
+          cov_count="$(find "$COV_DIR" -maxdepth 1 -type f -name 'cov*' | wc -l | tr -d ' ')"
+          if [ "$cov_count" -eq 0 ]; then
+            echo "GOCOVERDIR 未收到子进程覆盖率文件: $COV_DIR" >&2
+            exit 1
+          fi
+          go tool covdata percent -i="$COV_DIR" | tee quality-audit/subprocess-coverage-percent.txt
+          go tool covdata textfmt -i="$COV_DIR" -o=quality-audit/subprocess-coverage.out
+          go tool cover -func=quality-audit/subprocess-coverage.out > quality-audit/subprocess-coverage-summary.txt
+          rm -f winbash.exe
+          cat > quality-audit/coverage-scopes.txt <<EOF
+          两套覆盖率口径（不要混用）：
+          1) coverage.out / coverage-summary.txt：go test ./... -coverprofile 的 Go 包内语句覆盖率，
+             只覆盖测试进程内运行；不含另行构建的 winbash.exe 客户端/daemon 子进程和 smoke。
+          2) subprocess-coverage.out / subprocess-coverage-summary.txt（及 subprocess-cover/ 原始 GOCOVERDIR）：
+             用 go build -cover -coverpkg=./... 构建 instrumented exe，真实运行 smoke-gitbash.sh 后，
+             等 daemon 完全退出再收集；包含 CLI 与 daemon 子进程。本步骤共收集到 $cov_count 个 GOCOVERDIR 数据文件。
+          本抽查不改变发行包，也不作为 push/PR 绿灯门禁。
+          EOF
       - name: Upload audit reports
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -43,5 +69,11 @@ jobs:
             winbash/quality-audit/gofmt.txt
             winbash/quality-audit/coverage.out
             winbash/quality-audit/coverage-summary.txt
+            winbash/quality-audit/coverage-scopes.txt
+            winbash/quality-audit/smoke-instrumented.txt
+            winbash/quality-audit/subprocess-coverage-percent.txt
+            winbash/quality-audit/subprocess-coverage.out
+            winbash/quality-audit/subprocess-coverage-summary.txt
+            winbash/quality-audit/subprocess-cover/
           if-no-files-found: error
           retention-days: 14

@@ -819,8 +819,12 @@ $env:WINBASH_BENCH=1; go test ./cmd/winbash/ -run Latency -v
 在 GitHub Actions 手动运行 **Windows quality audit** 可下载 `winbash-windows-quality-<提交>`：
 `gofmt.txt` 只列 Git 跟踪的 Go 源码里需要格式化的文件（不检查 `third_party/`，不改文件）；
 Windows 上的 `go test ./...` 全部成功后，另有 `coverage.out` 和按函数汇总的 `coverage-summary.txt`。
-这是 Go 测试进程内的语句覆盖率，不含测试另行构建并启动的 `winbash.exe` 子进程或 shell smoke；
-不设覆盖率阈值，也不改变每次 push / PR 的 CI 门禁。
+这是 Go 测试进程内的**包级**语句覆盖率，不含测试另行构建并启动的 `winbash.exe` 子进程或 shell smoke。
+同一 artifact 还包含**真实子进程覆盖率**：用 `go build -cover -coverpkg=./...` 构建 instrumented exe，
+在独立 `GOCOVERDIR` 下运行 `smoke-gitbash.sh`，等 daemon 完全退出后收集，产出
+`subprocess-coverage.out`、`subprocess-coverage-summary.txt`、`subprocess-coverage-percent.txt`
+及原始 `subprocess-cover/`。两套口径写在 artifact 的 `coverage-scopes.txt` 里，互不替代；
+不设覆盖率阈值，也不改变每次 push / PR 的 CI 门禁或发行包。
 
 约束:**唯一直接依赖**是 `mvdan.cc/sh/v3`(实测带入 `golang.org/x/sys`、`golang.org/x/term` 两个间接依赖)。
 依赖镜像要设 `GOPROXY=https://goproxy.cn,direct`(`proxy.golang.org` 在本机不通)。
