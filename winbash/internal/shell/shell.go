@@ -147,14 +147,16 @@ type pathSnapshot struct {
 //     PATH 没了不该把定位也弄瞎 —— 与其让 ③ 层全盲,不如沿用上一份路径。
 //   - `unset PATH`(环境里有继承值,mvdan 的 unset 删掉覆盖层后 Get 会落回
 //     继承值):表现为「回到会话初始的 PATH」,派生跟着回到初始 searchPath。
-func (s *Session) syncSearchPath(env expand.Environ) {
+func (s *Session) syncSearchPath(env expand.Environ) *pathSnapshot {
 	cur := s.path.Load()
 	v := env.Get("PATH")
 	if !v.IsSet() || v.String() == cur.source {
-		return
+		return cur
 	}
 	val := v.String()
-	s.path.Store(&pathSnapshot{source: val, search: BuildSearchPath(val), suspicious: firstSuspiciousPathEntry(val)})
+	next := &pathSnapshot{source: val, search: BuildSearchPath(val), suspicious: firstSuspiciousPathEntry(val)}
+	s.path.Store(next)
+	return next
 }
 
 // suspiciousPathEntry 判断一个 PATH 条目是不是疑似 MSYS/POSIX 写法。
@@ -363,15 +365,14 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 
 	// 先让搜索路径跟上会话里最新的 PATH 变量(细则见 syncSearchPath)。放在入口、
 	// 在下面所有读者之前:locate 判层、envList(③ 层子进程与 ② 层 pwsh 的 env)、
-	// which 的 WithSearchPath 吃的都是同一条 s.searchPath()。每条外部命令都过
-	// execHandler,所以同一条请求里 `export PATH="…;$PATH" && mytool` 立刻生效;
-	// ② 层命令(svc/reg/ps/sys)虽不查 PATH,但给 pwsh 的 env 出自 envList,也
-	// 由这一次调用一并覆盖 —— 不需要它们各自再过一遍。
-	s.syncSearchPath(hc.Env)
+	// which 的 WithSearchPath 都读这一份不可变快照。管道各段并发过 execHandler
+	// 时,后一段发布新 PATH 不能改变本段已观察到的搜索路径。
+	path := s.syncSearchPath(hc.Env)
+	searchPath := path.search
 
 	// 把会话的搜索路径交给 ① 层(目前只有 `which` 需要它)。
 	// 走 ctx 而不是改 Builtin 的形状 —— Registry 里只有一种形状是它的价值所在。
-	ctx = builtins.WithSearchPath(ctx, s.searchPath())
+	ctx = builtins.WithSearchPath(ctx, searchPath)
 
 	// callGuard 把 `command -v` 改写成这个内部命令名;在这里直接分派,不把
 	// 内部名字暴露进用户可见的 ① 层 Registry。
@@ -384,7 +385,7 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 
 	// locate 一次判定 + (裸名字)定位,(层, 绝对路径)一起带走 —— 判层与下面的
 	// runExternal 共享同一次 PATH 扫描,不再各扫一遍(见 locate 顶上的注释)。
-	lay, abs := locate(args[0], s.searchPath())
+	lay, abs := locate(args[0], searchPath)
 	switch lay {
 	case layerBuiltin:
 		if code := builtins.Registry[args[0]](ctx, hc.Dir, args[1:], hc.Stdout, hc.Stderr); code != 0 {
@@ -412,7 +413,7 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 		// 分支后行为零变化。代价是 shell 包硬编码了 "pwsh" 这个名字:将来 ② 层若有
 		// 新命令要读 env/dir,必须同步这里(两条注释互指)。
 		if args[0] == "pwsh" {
-			ctx = winmgmt.WithEnv(ctx, envList(hc.Env, s.searchPath()))
+			ctx = winmgmt.WithEnv(ctx, envList(hc.Env, searchPath))
 			// 引擎常驻,所以 cwd 也必须每条同步(与 env 同一个理由):它的 cwd 是 daemon
 			// 启动时继承的那个,不会跟着会话的 `cd` 走。
 			ctx = winmgmt.WithDir(ctx, hc.Dir)
@@ -429,7 +430,7 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 	// 而 Global Constraints 不允许改环境变量。
 	// locate 的结果(绝对路径 / 是否命中)一起带下去,runExternal 对裸名字
 	// 直接采用,不再对同一个 searchPath 扫第二遍。
-	return s.runExternal(ctx, args, hc, abs, lay == layerPath)
+	return s.runExternal(ctx, args, hc, abs, lay == layerPath, searchPath)
 }
 
 // callGuard 是所有简单命令在执行前都会经过的一道窄门。
@@ -804,7 +805,7 @@ func (t *tailBuffer) String() string {
 // 直接采用,不再对同一个 searchPath 扫第二遍 —— 这是判层与执行共享同一次扫描的
 // 接缝。路径写法忽略这两个值:locate 那边的 stat 基准是**进程 cwd**,这里要按
 // 会话 cwd 重新解析后再定位(就是下面这段)。
-func (s *Session) runExternal(ctx context.Context, args []string, hc interp.HandlerContext, preAbs string, preOK bool) error {
+func (s *Session) runExternal(ctx context.Context, args []string, hc interp.HandlerContext, preAbs string, preOK bool, searchPath string) error {
 	// args[0] 有三种形态:裸名字(sed)、自带路径的相对写法(./t.sh)、自带路径的
 	// 绝对写法(/c/x/y.sh、C:\x\y.exe)。Which 对"自带路径"直接 os.Stat,而那个 stat
 	// 的基准是**进程** cwd(daemon 启动时那个目录),**不是**会话 cwd(hc.Dir ——
@@ -823,7 +824,7 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 		if !filepath.IsAbs(target) {
 			target = filepath.Join(hc.Dir, target)
 		}
-		abs, ok = builtins.Which(target, s.searchPath())
+		abs, ok = builtins.Which(target, searchPath)
 	} else {
 		// 裸名字:locate 那一次扫描的结果直接带走。
 		abs, ok = preAbs, preOK
@@ -862,7 +863,7 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 			// Node 生态挡在门外。所以先试**翻译**:认出「垫片在调哪个 node 脚本」
 			// 就直接 exec 那个脚本,使用者传来的参数一个字节都不经过 cmd。
 			// 认不出来才保持原来的拒绝(不猜)。
-			if call, ok := resolveNodeShim(abs, s.searchPath()); ok {
+			if call, ok := resolveNodeShim(abs, searchPath); ok {
 				argv0 = call.Prog
 				leading = call.Args
 			} else if cmdShellFallbackEnabled(os.Getenv) {
@@ -931,7 +932,7 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 	cmd.Stdin = hc.Stdin
 	cmd.Stdout = hc.Stdout
 	cmd.Stderr = tail
-	cmd.Env = envList(hc.Env, s.searchPath())
+	cmd.Env = envList(hc.Env, searchPath)
 
 	err, cleanupErr := procjob.Run(ctx, cmd)
 	if cleanupErr != nil {
