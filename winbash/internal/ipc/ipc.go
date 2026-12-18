@@ -110,6 +110,10 @@ const OpJSONBatch = "json-batch"
 // 不把数组误当作 shell 脚本执行。与只读查询 OpJSONBatch 无关。
 const OpScriptBatch = "script-batch"
 
+// OpScriptBatchEnvelope 是 --batch --batch-envelope 的显式版本化结果封套。
+// 旧 daemon 遇到未知 op 会明确拒绝，而不是把新旧输出格式悄悄混用。
+const OpScriptBatchEnvelope = "script-batch-envelope"
+
 // Request 是客户端发给 daemon 的一条请求。
 type Request struct {
 	// Proto 是发端的协议版本。daemon 收到与 ProtoVersion 不符的值会响亮报错,

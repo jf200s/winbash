@@ -183,7 +183,7 @@ func TestDiscoveryCommandsLocalStableAndSideEffectFree(t *testing.T) {
 	for _, want := range []string{
 		fmt.Sprintf("protocol=%d\n", ipc.ProtoVersion),
 		"output_modes=batch,json,json-batch,text\n",
-		"features=args,batch,capabilities,detach,endpoint,forget-session,fresh,help,idle,json,json-batch,prewarm-pwsh,script,session,strict-cwd,timeout,version,wait\n",
+		"features=args,batch,batch-envelope,capabilities,detach,endpoint,forget-session,fresh,help,idle,json,json-batch,prewarm-pwsh,script,session,strict-cwd,timeout,version,wait\n",
 	} {
 		if !strings.Contains(capText, want) {
 			t.Fatalf("--capabilities 文本缺少 %q:\n%s", want, capText)

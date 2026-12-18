@@ -78,6 +78,135 @@ func TestOrderedResults(t *testing.T) {
 	}
 }
 
+func TestRunEnvelopeSuccessAndNonzero(t *testing.T) {
+	names := []string{"one", "two", "three"}
+	n := 0
+	out, code, errs := RunEnvelope(context.Background(), names, func(_ context.Context, s string, jsonOut bool) (string, int, []string) {
+		if jsonOut || s != names[n] {
+			t.Fatalf("call %d: %q", n, s)
+		}
+		n++
+		switch n {
+		case 1:
+			return "a\nb", 0, nil
+		case 2:
+			return "", 7, []string{"bad"}
+		default:
+			return "\xff\x00", 0, nil
+		}
+	})
+	if errs != nil || code != 7 || n != 3 {
+		t.Fatalf("code=%d calls=%d errs=%v out=%s", code, n, errs, out)
+	}
+	var env Envelope
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("envelope decode: %v\n%s", err, out)
+	}
+	if env.Version != EnvelopeVersion || env.TotalCount != 3 || env.CompletedCount != 3 ||
+		env.StoppedAt != nil || env.Reason != ReasonCompleted || env.ExecutionUncertain ||
+		env.FirstExit != 7 || env.FailedIndex == nil || *env.FailedIndex != 1 || len(env.Results) != 3 {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+	if env.Results[0].Exit != 0 || env.Results[0].Stdout == nil || *env.Results[0].Stdout != "a\nb" ||
+		env.Results[1].Exit != 7 || env.Results[1].Stdout == nil || *env.Results[1].Stdout != "" ||
+		len(env.Results[1].Errors) != 1 || env.Results[1].Errors[0] != "bad" ||
+		env.Results[2].Binary != "/wA=" || env.Results[2].Stdout != nil {
+		t.Fatalf("unexpected results: %+v", env.Results)
+	}
+}
+
+func TestRunEnvelopeStoppedStates(t *testing.T) {
+	t.Run("cancel-before-next", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		calls := 0
+		out, code, errs := RunEnvelope(ctx, []string{"a", "b"}, func(context.Context, string, bool) (string, int, []string) {
+			calls++
+			return "", 0, nil
+		})
+		var env Envelope
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 0 || code != 1 || len(errs) != 1 || env.Reason != ReasonCancelled ||
+			env.CompletedCount != 0 || env.TotalCount != 2 || env.StoppedAt == nil || *env.StoppedAt != 0 ||
+			env.ExecutionUncertain || len(env.Results) != 0 {
+			t.Fatalf("env=%+v code=%d errs=%v calls=%d", env, code, errs, calls)
+		}
+	})
+
+	t.Run("cancel-during-script", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		first := true
+		out, code, _ := RunEnvelope(ctx, []string{"a", "b"}, func(context.Context, string, bool) (string, int, []string) {
+			if first {
+				first = false
+				cancel()
+				return "partial", 0, nil
+			}
+			t.Fatal("后续脚本不应再执行")
+			return "", 0, nil
+		})
+		var env Envelope
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
+			t.Fatal(err)
+		}
+		if code != 1 || env.Reason != ReasonCancelled || env.CompletedCount != 0 ||
+			env.StoppedAt == nil || *env.StoppedAt != 0 || !env.ExecutionUncertain || len(env.Results) != 0 {
+			t.Fatalf("env=%+v code=%d", env, code)
+		}
+	})
+
+	t.Run("result-overflow-keeps-prior-results", func(t *testing.T) {
+		calls := 0
+		out, code, errs := RunEnvelope(context.Background(), []string{"ok", "big", "later"}, func(_ context.Context, s string, _ bool) (string, int, []string) {
+			calls++
+			if s == "big" {
+				return strings.Repeat("x", maxOutput), 0, nil
+			}
+			return s + "-out", 0, nil
+		})
+		var env Envelope
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 2 || code != 1 || len(errs) != 1 || env.Reason != ReasonResultOverflow ||
+			env.CompletedCount != 1 || env.TotalCount != 3 || env.StoppedAt == nil || *env.StoppedAt != 1 ||
+			!env.ExecutionUncertain || len(env.Results) != 1 || env.Results[0].Stdout == nil || *env.Results[0].Stdout != "ok-out" {
+			t.Fatalf("env=%+v code=%d errs=%v calls=%d", env, code, errs, calls)
+		}
+		if env.FirstExit != 0 || env.FailedIndex != nil {
+			t.Fatalf("已完成的 ok 不应带非零 first_exit: %+v", env)
+		}
+	})
+
+	t.Run("encoded-overflow-marks-missing-result", func(t *testing.T) {
+		calls := 0
+		out, code, _ := RunEnvelope(context.Background(), []string{"a", "b"}, func(_ context.Context, _ string, _ bool) (string, int, []string) {
+			calls++
+			return strings.Repeat("\x01", maxOutput/6+1), 9, nil
+		})
+		var env Envelope
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 || code != 1 || env.Reason != ReasonResultOverflow || env.CompletedCount != 0 ||
+			env.StoppedAt == nil || *env.StoppedAt != 0 || !env.ExecutionUncertain ||
+			env.Results == nil || len(env.Results) != 0 {
+			t.Fatalf("env=%+v code=%d calls=%d", env, code, calls)
+		}
+	})
+
+	t.Run("legacy-array-run-unchanged", func(t *testing.T) {
+		out, code, errs := Run(context.Background(), []string{"x"}, func(context.Context, string, bool) (string, int, []string) {
+			return "ok", 0, nil
+		})
+		if code != 0 || errs != nil || out != `[{"exit":0,"stdout":"ok","errors":[]}]` {
+			t.Fatalf("legacy Run changed: out=%q code=%d errs=%v", out, code, errs)
+		}
+	})
+}
+
 func TestStopBeforeNextScript(t *testing.T) {
 	for _, tc := range []struct {
 		name string

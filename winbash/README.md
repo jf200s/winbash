@@ -57,6 +57,7 @@ go build -o winbash.exe ./cmd/winbash
 | `--help` / `-h` | 在 stdout 打印简短用法并退出 0（本地操作，不启动 daemon）；完整说明见本文件 |
 | `--capabilities` | 打印本地能力清单：版本、协议版本、平台、稳定排序的 `features` 与 `output_modes`。配 `--json`（或 `-j`）输出 schema=1 的 JSON 对象；纯本地、无副作用，只允许搭配 `--json`，不能与管理动作、脚本或其他参数同用 |
 | `--batch` | 从 stdin 读 UTF-8 JSON 脚本数组；一批只用一个 CLI 进程、一次请求，按输入顺序返回结果数组。见「批量脚本」 |
+| `--batch-envelope` | 仅与 `--batch` 同用：stdout 改为 schema=1 的**版本化结果封套**（`version` / `results` / `completed_count` / `stopped_at` / `reason` / `execution_uncertain` / `first_exit` / `failed_index`），在取消或结果超限时保留已完成进度并区分「结果缺失」与「未执行」。不带该旗标时旧数组输出字节不变。见「批量脚本」 |
 | `-c` / `--script` | 要执行的脚本(也可以直接写位置参数:`winbash ls -l`)。**-c 后面的位置参数**按真 bash 语义绑成 $0/$1…(`winbash -c 'echo $0 $1' foo bar` 输出 `foo bar`,与 `bash -c` 及脚本文件路径的绑法一致;修之前它们被静默扔掉)。参数按参数传,引号与空格原样保留。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,不会顺带执行脚本 |
 | `--json` / `-j` | 输出类型化 JSON 数组。与 `--detach` 同用时,父进程 stdout 改为单个状态对象(`pid` / `log` / `wait`,等待时另带 `exit`),子进程的实际输出仍进日志。**是整次调用的开关,写在 `-c` 之前**。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,`--status` 的输出也不是 JSON |
 | `--serve` | 前台运行 daemon |
@@ -117,7 +118,7 @@ AI 或脚本需要探测本机 winbash 时，优先用这三个纯本地命令�
 | `--fresh=false` / `--no-state=false` | 布尔否定按实际值 false 处理：不启用一次性会话，仍复用默认/显式 `--session`；只有值为 true 才触发一次性会话及与显式 `--session` 的冲突（`exit 2`） | 环境变量 `WINBASH_SESSION_NAME` 只是 `--session` 默认值，不与 `--fresh` 冲突 |
 | `--json=false` / `--wait=false` / `--detach=false` / `--strict-cwd=false` | 显式 false 等同关闭该开关：例如 `--wait=false` 无 `--detach` 也可正常运行脚本；`--detach=false` 本进程直接执行；`--strict-cwd=false` 走旧 cwd 路径 | 与必须开启的互斥项同给仍拒绝（如 `--json-batch --json=false` → `exit 2`） |
 | `--timeout` / `--idle` | 默认 `300s` / `30m`；`0` 明确表示不设限 / 永不退出；负数 `exit 2` | `--timeout` 约束执行与排队（两端计时差见旗标说明）；自动拉起的 daemon 不转发 `--idle 0`，要永不退出请显式 `--serve --idle 0` |
-| `--json` / `--json-batch` / `--batch` | `--json` 是整次调用开关，写在 `-c` 前；`--json-batch` 自带 JSON，只接受 `-c` 中的 ② 层只读查询且不能配 `--json=false`/位置参数/管理/`--detach`；`--batch` 从 stdin 读 JSON 脚本数组，不能与 `-c`、位置参数、管理、`--detach`、`--wait`、`--json`、`--json-batch` 同用（冲突均 `exit 2`） | `--json-batch` 在执行前整批校验，写入类查询一条都不执行；`--batch` 按序执行、非事务，已发生的副作用不回滚；两者遇到超时/结果过大/传输失败都不保证完整结果，不要自动重放 |
+| `--json` / `--json-batch` / `--batch` | `--json` 是整次调用开关，写在 `-c` 前；`--json-batch` 自带 JSON，只接受 `-c` 中的 ② 层只读查询且不能配 `--json=false`/位置参数/管理/`--detach`；`--batch` 从 stdin 读 JSON 脚本数组，不能与 `-c`、位置参数、管理、`--detach`、`--wait`、`--json`、`--json-batch` 同用（冲突均 `exit 2`）；`--batch-envelope` 只能搭配 `--batch` | `--json-batch` 在执行前整批校验，写入类查询一条都不执行；`--batch` 按序执行、非事务，已发生的副作用不回滚；两者遇到超时/结果过大/传输失败都不保证完整结果，不要自动重放 |
 | `--detach` / `--wait` | `--detach` 必须配非空 `-c`/`--script`；`--wait` 必须配 `--detach` 且不能重复给（`exit 2`）。透传显式脚本参数并在位置参数前加 `--` | 父进程默认立即 `exit 0`，脚本结果只看日志；加 `--wait` 才等待并回传子进程真实退出码；`--wait` 自身不转发给子进程 |
 | `--strict-cwd` | 当前目录须为可验证、可进入的绝对目录，否则 `exit 1` 且不执行脚本；不能配管理开关或 `--json-batch`（`exit 2`）；`--detach` 透传 | 排队期间目录消失也不执行；非严格模式默认仍只提示并在原目录执行 |
 
@@ -435,6 +436,9 @@ BRE 这一条是修过的:**早先默认按整串字面匹配**,于是这几个�
 - 从文件或管道读到 EOF 后才提交。先校验整个数组格式（1–256 条非空字符串，不能含 NUL，输入最多 1 MiB），再逐项解析执行。脚本本身拿到空 stdin。不能与 `-c`、位置参数、管理动作、`--detach`、`--wait`、`--json` 或 `--json-batch` 同用。
 - 一批对应一个长度前缀请求帧（`op=script-batch`），在同一会话中顺序执行，排队和执行共享一次 `--timeout` 预算，结果收齐后一次返回，不是交互流。目录仅在批首对齐，变量和目录变化会传给下一项。`--fresh` 作用于整批，`--session` 指定持久会话，二者互斥。嵌套调用照旧在本地一次性会话运行。
 - 超时、取消或编码后的结果超过 8 MiB 时不再启动剩余项。批次不是事务，已发生的副作用不会回滚。遇到传输、写出或结果超限错误，可能拿不到完整结果；请检查进程退出码及 stderr，不要自动重放。旧 daemon 不认识新操作时先执行 `winbash --stop`。
+- **可选版本化封套（`--batch-envelope`）**：与 `--batch` 同用，stdout 改为单个 JSON 对象，旧 `--batch` 数组输出保持字节兼容。字段：`version`（当前 1）、`total_count`、`results`（只含已拿到完整结果的记录，格式同旧数组项）、`completed_count`（`== len(results)`）、`stopped_at`（0 基停止下标，全部完成为 `null`）、`reason`（`completed` / `cancelled` / `result_overflow` / `result_missing`）、`detail`、`execution_uncertain`、`first_exit`（`results` 中首个非零退出码，无则 0）、`failed_index`（`results` 中首个非零项下标，无则 `null`）。
+  - `execution_uncertain=true` 表示 `stopped_at` 指向的脚本**已经启动但结果缺失**（取消/超限/编码失败），副作用可能已发生；`false` 表示该脚本尚未启动，且 `stopped_at` 之后的所有下标确定**未执行**。完整完成时 `stopped_at=null`、`execution_uncertain=false`。
+  - 非零退出但整批仍执行完时 `reason=completed`、`first_exit`/`failed_index` 给出第一处非零；CLI 退出码沿用首个非零（提前停止时为 1）。协议上是显式 `op=script-batch-envelope`，旧 daemon 会明确拒绝而不会伪装成旧数组。
 - 在 Windows 上从本目录运行 `py bench-batch.py .\winbash.exe`，用独立热 daemon 对比 100 次直接调用与一批 100 条，报告 5 轮中位数。此处量的是每条脚本的端到端成本，不是纯 TCP 延迟。
 
 #### 批量查询：`--json-batch`

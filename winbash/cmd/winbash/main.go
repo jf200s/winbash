@@ -107,6 +107,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&version, "version", false, "打印版本并退出(本地操作,不连接 daemon)")
 	fs.BoolVar(&capabilities, "capabilities", false, "打印版本化能力清单并退出(本地操作,不连接 daemon);可配 --json")
 	batch := fs.Bool("batch", false, "从 stdin 读取 UTF-8 JSON 脚本数组，一次请求按顺序执行并返回结果数组")
+	batchEnvelope := fs.Bool("batch-envelope", false, "与 --batch 同用：输出带版本与进度的 JSON 结果封套（旧数组模式不变）")
 	fs.StringVar(&script, "c", "", "要执行的脚本")
 	fs.StringVar(&script, "script", "", "要执行的脚本(同 -c)")
 	fs.BoolVar(&jsonOut, "json", false, "输出类型化 JSON")
@@ -308,6 +309,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// `--json --status` 同样把 --json 静默吞掉。与上面 --fresh/--session 的守卫同一原则:
 	// --serve/--stop/--status 只用于 daemon 管理,组合不合法就响亮拒绝。
 	scriptGiven := explicit["c"] || explicit["script"] || len(fs.Args()) > 0
+	if *batchEnvelope && !*batch {
+		fmt.Fprintln(stderr, "winbash: --batch-envelope 只能与 --batch 同用")
+		return 2
+	}
 	if *batch && (scriptGiven || serve || stop || status || detach || wait.count != 0 || *jsonBatch || jsonOut) {
 		fmt.Fprintln(stderr, "winbash: --batch 从 stdin 读取脚本数组，不能与 -c、位置参数、管理操作、--detach、--wait、--json 或 --json-batch 同用")
 		return 2
@@ -450,7 +455,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	var opts []client.Option
 	if *batch {
-		opts = append(opts, client.ScriptBatch())
+		if *batchEnvelope {
+			opts = append(opts, client.ScriptBatchEnvelope())
+		} else {
+			opts = append(opts, client.ScriptBatch())
+		}
 	}
 	if *jsonBatch {
 		opts = append(opts, client.JSONBatch())
