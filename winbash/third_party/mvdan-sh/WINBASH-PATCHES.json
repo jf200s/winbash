@@ -1,0 +1,202 @@
+{
+  "schema": 1,
+  "upstream": {
+    "module": "mvdan.cc/sh/v3",
+    "version": "v3.14.1",
+    "zip_h1": "h1:bXkhQWNHCs0KZEChF8hYS6FC+T2N9mUZLbQv9blditI=",
+    "gomod_h1": "h1:syYCoFET8w9tvevxiXUtY8/ICrU+l26jHmhJDra3Vwo="
+  },
+  "patches": [
+    {
+      "id": "§1",
+      "name": "read -d delimiter",
+      "files": [
+        "interp/builtin.go",
+        "interp/runner.go"
+      ],
+      "tests": [
+        "internal/shell/pbb_corpus_test.go"
+      ]
+    },
+    {
+      "id": "§2",
+      "name": "mapfile -n count",
+      "files": [
+        "interp/builtin.go"
+      ],
+      "tests": [
+        "internal/shell/pbb_corpus_test.go"
+      ]
+    },
+    {
+      "id": "§3",
+      "name": "open PathError errors.As",
+      "files": [
+        "interp/runner.go"
+      ],
+      "tests": [
+        "internal/shell/openerr_test.go"
+      ]
+    },
+    {
+      "id": "§4",
+      "name": "cd and \u003e\u0026 wording + closed-fd write errors",
+      "files": [
+        "interp/builtin.go",
+        "interp/runner.go",
+        "interp/api.go",
+        "interp/fdtable.go",
+        "interp/interp_test.go"
+      ],
+      "tests": [
+        "internal/shell/cdwording_test.go",
+        "internal/shell/writeerr_test.go"
+      ]
+    },
+    {
+      "id": "§5",
+      "name": "fd table for fd 3+",
+      "files": [
+        "interp/fdtable.go",
+        "interp/runner.go",
+        "interp/api.go",
+        "interp/builtin.go",
+        "interp/interp_test.go"
+      ],
+      "tests": [
+        "internal/shell/fdtable_test.go"
+      ]
+    },
+    {
+      "id": "§6",
+      "name": "read-only runner state summary",
+      "files": [
+        "interp/runner_state.go"
+      ],
+      "tests": [
+        "internal/daemon/option_status_test.go"
+      ]
+    },
+    {
+      "id": "§7",
+      "name": "associative array length",
+      "files": [
+        "expand/param.go"
+      ],
+      "tests": [
+        "internal/shell/shell_test.go",
+        "internal/shell/corpus_test.go",
+        "internal/shell/pbb_corpus_test.go"
+      ]
+    },
+    {
+      "id": "§8",
+      "name": "internal ChangeDir API",
+      "files": [
+        "interp/api.go"
+      ],
+      "tests": [
+        "internal/shell/changedir_test.go",
+        "internal/daemon/stdin_cwd_test.go"
+      ]
+    },
+    {
+      "id": "§9",
+      "name": "read-only HasFunction query",
+      "files": [
+        "interp/handler.go"
+      ],
+      "tests": [
+        "internal/shell/commandv_test.go"
+      ]
+    }
+  ],
+  "files": {
+    "LICENSE": "ce63850f77649f00d1394045e2794ffb09a5596beabac51c9548edd958845d7c",
+    "README.md": "4e99f73487fd2220088bcd82debfd8472c169298ba470263b1479d25b7018c0f",
+    "WINBASH-PATCH.md": "4c531fa775c5a821ef93fa80cbc31d700af613f8ad2269c1a04af0667c8c8c1e",
+    "cmd/gosh/main.go": "d51b405e0ecd34991372b3d6c01e65280e1449e42b4d75d049e8a3dbcf00b443",
+    "cmd/gosh/main_test.go": "8a2270109856f8e36353da8e637c5f72a485f1e39c4424108c5ed682638fd51c",
+    "cmd/shfmt/main.go": "4a3d290c94c731fa1d4b422b55db1ca5e1a0aaaef167f60447cd978a00ea480f",
+    "cmd/shfmt/main_test.go": "b6c2824b18edd08d4eb009de8332683df17a4f46783e31c263c4619336857844",
+    "expand/arith.go": "488d94b5f211c265fc4970a9befa734c541f176b74f4311cf5616c37ebf70ab9",
+    "expand/braces.go": "11222c9e6f70969598576a11fe2e90f44430ee96965af6ccf2cb9f70494f8c3e",
+    "expand/braces_test.go": "f05f3c46aab2495258ec76f8a0bad56a9fbb1d23ea8cfa6972385a21590e3872",
+    "expand/doc.go": "4ed96c8b8c58abd1ffaea058859899f2a100ba3517f3bd69148a3bb6310cc5cd",
+    "expand/environ.go": "4f5ccf06be4c6872c483e44fc731bdfceef8130274fc4da72695cd1aa0312c58",
+    "expand/environ_test.go": "47275b807c55433f9856a569d01879dae5a21e539f1d12f08cd61445f13cbc46",
+    "expand/expand.go": "87e1fcdeeab39de6d22c96bbc5e53121666515b1addbdfebf5509d06d1333fc6",
+    "expand/expand_test.go": "2e5698bfcf6da3d8c38f24a0b5620724a8d561c1cc3a7fc083737f75831d03ca",
+    "expand/param.go": "3ba9f715bfa55e72857145b9cfa96fe2f1e0a77e0024083b5a3964eba98e9f34",
+    "expand/valuekind_string.go": "856c6784c8aae96c9b49bfd7ed717ae5fa60bcfd188d8d78f2732f1f337d41dc",
+    "fileutil/file.go": "6abc9823022e513f16f38d2cc36e5840165efbf20d83fecc404a20a3877589eb",
+    "fileutil/file_test.go": "ac5ccb36fdd33e37d67ab364943d6eeacde48320a832ed7f80ffa1574a28a770",
+    "go.mod": "95c0b4d2dab2c59a017949cec731d3ba685666802ca283133415adf2932ff8d2",
+    "go.sum": "ec282c1a4bb249cd51a822780d37ab963a7fd8b539749a3879f520f45495a703",
+    "internal/pattern.go": "8b96e555a55f0aa1e0d504a96170b0df813229a8af889babd15228c2d3ece317",
+    "internal/sparse.go": "c0a2261d3201fa59e004cbdbd22b1c3bab6f01303b289c4dc7bef6f296c0fb70",
+    "internal/testing.go": "db49a22609e0bab6c8c19d09bdda9cf433c06f8f5c952dfeed753923a498892e",
+    "interp/api.go": "c1e8d4e341d6281cbb86beaf24ef31fb57ec0b4d30a02ab5d214dc19ef2b1a83",
+    "interp/builtin.go": "e91b31f32e965c5fdc3e486f32a2f35a74bdcf831afa17d8d52bdf32ce513a59",
+    "interp/example_test.go": "b188c81db6c73abc438e937a901ae111b6f9a6036c700a352123600216e6ace0",
+    "interp/fdtable.go": "aeecbe51dddb5c3cd42e7117721b23b4c7254a22243f2dcd011db0fc5e1e3fe4",
+    "interp/handler.go": "1cdbf6cc473326300f315f0a9f10499e9c9dfbd68976d42348860041469c2f2f",
+    "interp/handler_test.go": "ecd19cb86a8ed1949dcf3c86afd7f746cd9f41b5ef9970caf749364f82e2c51c",
+    "interp/help.go": "272a468486f565b34c71747b25c35dc8f4f7c7f204dce2996cb8851079cb1abe",
+    "interp/interp_test.go": "08fc0f937283b110c6d02a9a54752dd6503ba04da24f906f8cc59703d3ace538",
+    "interp/notwindows_test.go": "da4dd76b517840bb6c5ac11a6c19e2bec90eafffe31de6cdaa1e34682e45f377",
+    "interp/os_atim.go": "315211d1a33d7762c626a210052a49d5aac488711703daebe5c3bb87a14dc796",
+    "interp/os_atimespec.go": "41d32785d36afb9baba38fd6e690cc464c7d796fafc1c03a93c9fd99bb2b6386",
+    "interp/os_notunix.go": "dd849ddc6243865269426d02835b1ee36ebbcd1d7a68b8fdd8a1a113e7445005",
+    "interp/os_other.go": "d9556afb46cb9e850e33b3d10f7df77763e8c61898fb195bf0ed38564a68573d",
+    "interp/os_unix.go": "66134ba76952ba316b50d2f5260071f2f3282c5ea7a9d6d7b59fa33ffae16cf3",
+    "interp/os_windows.go": "aea15be389b33d1e1d5ae7e630902d2c56e5d9a352100aa52adbfc4814ad21ca",
+    "interp/runner.go": "ecc1c167399f7af22947e5dd632893a77ad7069e8407875666146ac019d3c1e1",
+    "interp/runner_state.go": "887918c9b90e5475d68b5ada3414475ba67b293eee3c07d8c00edbe0d787eca4",
+    "interp/stdin_js.go": "fac0098382f7cde280fddc88ed64a166f05cce761ad0d4c338c3fc53323e3445",
+    "interp/stdin_os.go": "7d6783f9ba513b36d84968fa177b9f5106d64292f1d7cdb2087ce544a3e5b63c",
+    "interp/test.go": "77e8fcce1b6a8fd3a5a495fda5a08cb785ecf21da48918eaaa33e91d8e94a77c",
+    "interp/test_classic.go": "a8840ff52db6137b1b0fadc69ef56e24848514c46fa7c99fc4542c398c89400c",
+    "interp/trace.go": "f4ea46ed004cde5473b6f387113f4b9c5df625dd438802872f7d99ce352dc43b",
+    "interp/unexported_test.go": "2c5fad96e9f732775cad4f38165987c9674e475fdd257ec834ad85a798442783",
+    "interp/unix_test.go": "4fa4ac255b4d5cd91915df8c5db9428ad73cc129bad88fec86bd762d0641a109",
+    "interp/vars.go": "fe366b761d840d77ef95f45da4ffb7b8382c55a926eb86c11274a79eb1969a83",
+    "interp/windows_test.go": "f558f1ef6c07cd2b89f83aeb00233a43001470ded64b3379091bb0837d657ae3",
+    "pattern/example_test.go": "7755710314fcdca5361d39443eda15b1749932df56832b99cbec3fa23cda7d9e",
+    "pattern/pattern.go": "1a60863abdaa6325661288aaa96248e322dfdca7870e0f956514c3509c67c229",
+    "pattern/pattern_test.go": "4dafc36d48bcb261f1bba317045b2008de363d4522b80989eb7c8d50da2a98c2",
+    "shell/doc.go": "5827665e9ad9eae01d09c386e4280baaa672a1d5144c4b515abc3f8e263666df",
+    "shell/example_test.go": "2a74eb417d33c94a9d4f9949b6287bcbebfafcfa492d8787056498f045ee289b",
+    "shell/expand.go": "11d4bcc61c422ee974a5416d15c6789a9d625aba7f1dbf22830ef0a844ab3258",
+    "shell/expand_test.go": "13d97c7d6b1e8ababe7ef173465779687109d3952af944bc5a8f4e3ffb7e9f7e",
+    "syntax/bench_test.go": "c483e339063b44de80dbd431e3bf76114efed0ea46cc80a39079ecda115d837c",
+    "syntax/braces.go": "da17bfe41bf67a60557d443a78d0e18349a3a4eb714645993676831ebce49569",
+    "syntax/doc.go": "cf0d9c337e9c1444ba4722ef2eed72a685fbda3a7ff0386beddc892bebb507a9",
+    "syntax/example_test.go": "a9b3bcd9dbd3edfa80e33692bf3fe9aea2ef4f01b03bb1fbd664a3c3136edcd6",
+    "syntax/filetests_test.go": "89bc1db3168f80fcc98804b50fddf1de2815ff5f217d89f149cfd6cc71df58cd",
+    "syntax/fuzz_test.go": "52f12c266e34aec6729da3a736b13267adaec0231dd2ece25b953a083ac6dfb2",
+    "syntax/gen_token_parse.go": "52da862244c37ea3b356dca473b413e28ff4cce358823cfa864dd3e5a55b5702",
+    "syntax/lexer.go": "f7d3135c68a98870b5958b305ef03d7ca307725dbd261ccbd2eaaba5cb9a4444",
+    "syntax/nodes.go": "5c0ca55a5272b576adbfc58290a8d83c524331a09f65f294799d60aa520ea9c1",
+    "syntax/parser.go": "5578ab42326a993385ff8736d26f80dfbd9c148a7aedfbbdb9abcf9eed3b862b",
+    "syntax/parser_arithm.go": "b40f7c22c74dd948a3cd95fd864fdb3847f33dac3aa9444ca1e0d6b0e6a82840",
+    "syntax/parser_linux_test.go": "cb786a4c9dbc54307c38c885431c5ec98c69681a6a8d435cea930b6b61a05fd3",
+    "syntax/parser_other_test.go": "fd2cc9608a639fc0339505e9fd9917c1bcaeb9595f7b8a498761b2180e0fa9d2",
+    "syntax/parser_test.go": "6694acf2a8e85859e0047060b88a745c68d1c0736c48a3487e4d33e9fd0526a7",
+    "syntax/printer.go": "a1701fdb516019f13b27b71ef31cda3db131d6267637b8f1d45c614a3104eef1",
+    "syntax/printer_test.go": "bcf976618e863071babc9af1f22bb0ed6b5115697c3a00d414b3693de4dcf55e",
+    "syntax/quote.go": "e37e53b7779af2ccefb09a05012839f6d0d044cf1ba6bfa12407b7495f954ca7",
+    "syntax/quote_test.go": "a9ed2541c09f613bf74109c0a483bee0bfdb3cde2ea0d08ce08bc18987901843",
+    "syntax/simplify.go": "f381cac3ad0919e74775918c60f57633181a89a00ce9ad5bb6b0079815eeaf8a",
+    "syntax/simplify_test.go": "abb6dd7b9c738ced2f4bf6135432b0905d14e6195bf5d3d9fd6d7cf058dfeed2",
+    "syntax/token_string.go": "338c8072175ce2c66832620631b4d10bd2332c8d72fcebbf3716eab623004695",
+    "syntax/tokens.go": "221638903d0f1ddc810fc7be5646096a8045810d07c2e1469a7cf797470ab5c8",
+    "syntax/tokens_parse.go": "3965deca29adae851bd215e7880c07e25da7760007a684dd4e84b68820309966",
+    "syntax/typedjson/json.go": "a77125d8111121c966de0c2646baf355be5d5a9b30dc99f5971767c1a2da3757",
+    "syntax/typedjson/json_test.go": "471760422200ca0c8c3f719d23c149d5ffddf373db56d3cbfe3375afc01a399f",
+    "syntax/walk.go": "eb4af1eeca68566cdf89f41e045495386274df2f9b4c441dde863f7157a100e5",
+    "syntax/walk_test.go": "a4b25e289f399fc676ba31d6aaecf5bf2990d31b6a5ba5ca507ddb8c0286532b"
+  },
+  "file_count": 84,
+  "tree_sha256": "62c1789fc5bf68bfa18ca41d765d38ae43eef6a8d4e1a8298772dfb2435b7e76"
+}
