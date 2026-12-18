@@ -977,11 +977,12 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 	// 拿不准的形状(POSIX 形式、相对路径、短名与长名混写)归一化后必不相等,
 	// 一律照旧走完整 cd 路径 —— 这里只会少做、不会做错。
 	if req.Cwd != "" && !sameDir(req.Cwd, execSess.Dir()) {
-		// client 传来 cwd 时先切过去。失败**不致命**(继续在旧目录执行),但绝不能
-		// 静默 —— 原先这里丢掉了退出码,于是"cd 没成功"与"根本没请求切目录"在输出上
-		// 完全一样,而使用者以为自己在目标目录里。把它作为一条错误行带回去。
-		if _, exit, errs := execSess.Run(ctx, "cd "+shellQuote(req.Cwd), false); exit != 0 {
-			note = append(note, errs...)
+		// client 传来 cwd 时走 Runner.ChangeDir。不能再把请求拼成
+		// `cd <quoted>` 脚本:那会执行用户会话里的 cd 函数/别名并触发 EXIT
+		// trap,还可能被函数静默吞掉。失败**不致命**(继续在旧目录执行),但
+		// 绝不能静默,所以把错误行带回去。
+		if err := execSess.ChangeDir(ctx, req.Cwd); err != nil {
+			note = append(note, err.Error())
 			note = append(note, fmt.Sprintf("client: 无法切换到 %s,已在原目录 %s 下执行", req.Cwd, execSess.Dir()))
 		}
 		if expired() {
@@ -1284,11 +1285,6 @@ func restrictEndpointFile(endpoint string) error {
 			err, strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-// shellQuote 把一段文本变成安全的单引号 shell 字面量。
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // sameDir 判断两个目录是不是同一个 —— 只用于「能不能跳过 cd」的比较,不碰文件系统。
