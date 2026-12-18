@@ -741,6 +741,7 @@ func (d *daemon) pickSession(name string, deadline time.Time) (*sessionEntry, er
 
 	// 锁外建。建完再抢锁:期间可能有人建了同名会话,也可能 daemon 开始关停。
 	sess := shell.NewSessionWithStandby(d.standby)
+	sess.SetOutputLimit(maxCollectedOutput)
 	e := &sessionEntry{
 		name: name,
 		sess: sess,
@@ -964,6 +965,7 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 	execSess := e.sess
 	if req.Fresh {
 		execSess = shell.NewSessionWithStandby(d.standby)
+		execSess.SetOutputLimit(maxCollectedOutput)
 		defer func() { _ = execSess.Close() }()
 		if expired() {
 			return
@@ -1221,16 +1223,49 @@ func startStdinStream(sess *shell.Session, conn net.Conn) (stop func(), err erro
 // 所以只算加固项。
 const writeBudget = 10 * time.Second
 
+// maxCollectedOutput 限制一次普通或 --json-batch 请求收集的原始输出字节数。
+// 40 MiB 原始字节经 Response.Out 的 base64 编码后约 53 MiB，为 JSON 包装与
+// 错误行留出余量；编码后的最终响应仍按协议帧上限校验。
+const maxCollectedOutput = 40 << 20
+
 func writeResponse(conn net.Conn, resp ipc.Response) error {
+	return writeResponseLimit(conn, resp, ipc.MaxMessageBytes)
+}
+
+func writeResponseLimit(conn net.Conn, resp ipc.Response, limit int) error {
 	// 无差别盖章:client 识别「连上的是旧 daemon」靠的就是这个字段为 0。
 	// 放在唯一出口而不是各个调用点,免得将来新增一条 return 忘了盖。
 	resp.Proto = ipc.ProtoVersion
-	_ = conn.SetWriteDeadline(time.Now().Add(writeBudget))
 	b, err := ipc.EncodeResponse(resp)
 	if err != nil {
 		return err
 	}
+	if len(b) > limit {
+		b, err = ipc.EncodeResponse(oversizedResponse(resp))
+		if err != nil {
+			return err
+		}
+		if len(b) > limit {
+			return fmt.Errorf("daemon: 过大响应提示仍超过单帧上限 %d", limit)
+		}
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(writeBudget))
 	return ipc.WriteMessage(conn, b)
+}
+
+func oversizedResponse(orig ipc.Response) ipc.Response {
+	exit := orig.Exit
+	if exit == 0 {
+		exit = 1
+	}
+	return ipc.Response{
+		Proto: ipc.ProtoVersion,
+		OK:    false,
+		Exit:  exit,
+		Errors: []string{
+			"结果过大：编码后的响应超过协议单帧上限；脚本可能已经执行并产生副作用，结果未交付，不要自动重试",
+		},
+	}
 }
 
 // newToken 生成一个 128 位随机 token(hex 编码,32 字符)。
