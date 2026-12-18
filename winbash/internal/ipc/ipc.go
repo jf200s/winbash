@@ -16,6 +16,9 @@ import (
 // maxMessageBytes 是单帧 payload 的上限。超出视为协议损坏,而非合法请求。
 const maxMessageBytes = 64 << 20
 
+// MaxMessageBytes 是协议允许的单帧 payload 上限，供 daemon 在写出响应前校验。
+const MaxMessageBytes = maxMessageBytes
+
 // ErrPayloadTooLarge 表示请求帧超过单帧上限(64 MiB)。
 //
 // 抽成哨兵错误是为了让调用方能把它与「连接断了」区分开:前者**重试必然再失败**

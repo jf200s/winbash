@@ -58,6 +58,9 @@ type Session struct {
 	outBuf, errBuf bytes.Buffer
 	stdout, stderr *switchWriter
 
+	// outputLimit bounds stdout+stderr bytes collected by one Run. 0 is unlimited.
+	outputLimit int
+
 	// jsonOut 是全局的 --json 开关,② 层命令据此决定输出 TSV 还是类型化 JSON。
 	// 放在 Session 上而不是每次 Run 传下去:命令实现只拿到 ctx,
 	// 而开关属于"这一次调用",由调用方在 Run 时设定。
@@ -1318,6 +1321,9 @@ func releaseSessionBuffer(b *bytes.Buffer) {
 	b.Reset()
 }
 
+// SetOutputLimit bounds bytes collected per Run. Non-positive means unlimited.
+func (s *Session) SetOutputLimit(limit int) { s.outputLimit = limit }
+
 // Run 执行一段脚本,返回 stdout、退出码和错误行。
 //
 // 退出码沿用 shell 惯例:0 成功,非零失败;语法解析失败返回 2。
@@ -1346,8 +1352,14 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 
 	releaseSessionBuffer(&s.outBuf)
 	releaseSessionBuffer(&s.errBuf)
-	s.stdout.Set(&s.outBuf)
-	s.stderr.Set(&s.errBuf)
+	budget := newOutputBudget(s.outputLimit)
+	if budget == nil {
+		s.stdout.Set(&s.outBuf)
+		s.stderr.Set(&s.errBuf)
+	} else {
+		s.stdout.Set(budget.wrap(&s.outBuf))
+		s.stderr.Set(budget.wrap(&s.errBuf))
+	}
 	defer func() {
 		s.stdout.Set(nil)
 		s.stderr.Set(nil)
@@ -1416,6 +1428,13 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 	// 干净值后新快照不带标记,警告自然消失。
 	if sus := s.path.Load().suspicious; sus != "" {
 		errs = append(errs, pathSyntaxWarning(sus))
+	}
+	if budget != nil && budget.overflow.Load() {
+		errs = append(errs, outputLimitMessage(s.outputLimit))
+		if exit == 0 {
+			exit = 1
+		}
+		return "", exit, errs
 	}
 	return s.outBuf.String(), exit, errs
 }

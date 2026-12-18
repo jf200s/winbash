@@ -22,7 +22,7 @@ type jsonCallKey struct{}
 // RunJSONBatch 明确选择只读查询语法，而不是在任意 shell 脚本输出中猜 JSON
 // 边界。一次请求内复用同一个 Session 的引擎；不用脚本函数、cwd、stdin 或重定向。
 func (s *Session) RunJSONBatch(ctx context.Context, script string) (string, int, []string) {
-	return runJSONBatch(ctx, script, func(args []string, out, errw io.Writer) int {
+	return runJSONBatchWithLimit(ctx, script, s.outputLimit, func(args []string, out, errw io.Writer) int {
 		conn, err := s.psEngine(ctx)
 		if err != nil {
 			fmt.Fprintln(errw, errs.Errorf(args[0], err.Error(), "确认 PowerShell 7（pwsh）可用"))
@@ -30,6 +30,10 @@ func (s *Session) RunJSONBatch(ctx context.Context, script string) (string, int,
 		}
 		return winmgmt.Registry[args[0]](ctx, conn, args[1:], true, out, errw)
 	})
+}
+
+func runJSONBatch(ctx context.Context, script string, query func([]string, io.Writer, io.Writer) int) (string, int, []string) {
+	return runJSONBatchWithLimit(ctx, script, 0, query)
 }
 
 type batchResult struct {
@@ -46,13 +50,14 @@ type batchResponse struct {
 
 // 单条查询的原始数组直接嵌入，避免数字被再次解成 float64。只在每条命令
 // 自己的 writer 上收集，不切 stdout 行。普通查询失败不阻止后面的查询。
-func runJSONBatch(ctx context.Context, script string, query func([]string, io.Writer, io.Writer) int) (string, int, []string) {
+func runJSONBatchWithLimit(ctx context.Context, script string, outputLimit int, query func([]string, io.Writer, io.Writer) int) (string, int, []string) {
 	calls, err := parseBatch(script)
 	if err != nil {
 		return "", errs.ExitUsage, []string{errs.Errorf("--json-batch", err.Error(),
 			"只支持用分号或换行分隔的 ② 层只读查询；例：winbash --json-batch -c 'sys os; sys mem'")}
 	}
 	resp := batchResponse{Results: make([]batchResult, 0, len(calls)), Errors: []string{}}
+	budget := newOutputBudget(outputLimit)
 	for i, args := range calls {
 		if err := ctx.Err(); err != nil {
 			resp.Errors = append(resp.Errors, fmt.Sprintf("第 %d 条查询开始前中止: %s", i+1, err))
@@ -63,7 +68,19 @@ func runJSONBatch(ctx context.Context, script string, query func([]string, io.Wr
 		}
 
 		var out, diagnostics bytes.Buffer
-		result := batchResult{Exit: query(args, &out, &diagnostics)}
+		outWriter, diagWriter := io.Writer(&out), io.Writer(&diagnostics)
+		if budget != nil {
+			outWriter, diagWriter = budget.wrap(outWriter), budget.wrap(diagWriter)
+		}
+		result := batchResult{Exit: query(args, outWriter, diagWriter)}
+		if budget != nil && budget.overflow.Load() {
+			resp.Results = make([]batchResult, 0, len(calls))
+			resp.Errors = append(resp.Errors, fmt.Sprintf("第 %d 条查询: %s", i+1, outputLimitMessage(outputLimit)))
+			if resp.Exit == 0 {
+				resp.Exit = errs.ExitError
+			}
+			break
+		}
 		if result.Exit == 0 {
 			b := bytes.TrimSpace(out.Bytes())
 			if len(b) == 0 || b[0] != '[' || !json.Valid(b) {
