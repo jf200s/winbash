@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -750,5 +751,76 @@ func TestDetachOutputWriteFailureReportsStartedProcess(t *testing.T) {
 				t.Fatalf("detach should start once and create one log, got %d", logs)
 			}
 		})
+	}
+}
+
+func TestEmptyCScriptDoesNotExecutePositional(t *testing.T) {
+	ep := tmpEndpoint(t)
+	startDaemon(t, ep)
+	t.Cleanup(func() { _, _, _ = runCLI(t, "--stop", "--endpoint", ep) })
+	for _, args := range [][]string{
+		{"-c", "", "echo", "SHOULD-NOT-RUN"},
+		{"--script", "", "echo", "SHOULD-NOT-RUN"},
+	} {
+		full := append([]string{"--endpoint", ep}, args...)
+		code, out, errOut := runCLI(t, full...)
+		if code != 2 || out != "" || !strings.Contains(errOut, "没有要执行的脚本") || strings.Contains(out, "SHOULD-NOT-RUN") {
+			t.Fatalf("%v: exit=%d out=%q stderr=%q", args, code, out, errOut)
+		}
+	}
+}
+
+func TestFreshFalseExplicitBehavior(t *testing.T) {
+	ep := tmpEndpoint(t)
+	startDaemon(t, ep)
+	t.Cleanup(func() { _, _, _ = runCLI(t, "--stop", "--endpoint", ep) })
+	t.Setenv("WINBASH_SESSION_NAME", "issue45-env")
+
+	for _, tc := range []struct {
+		flag, script, probe string
+	}{
+		{"--fresh=false", "F45A=one", `echo "${F45A:-missing}"`},
+		{"--no-state=false", "F45B=two", `echo "${F45B:-missing}"`},
+	} {
+		if code, out, errOut := runCLI(t, "--endpoint", ep, tc.flag, "-c", tc.script); code != 0 || out != "" {
+			t.Fatalf("%s set: exit=%d out=%q stderr=%q", tc.flag, code, out, errOut)
+		}
+		if code, out, errOut := runCLI(t, "--endpoint", ep, "-c", tc.probe); code != 0 || strings.TrimSpace(out) == "missing" || strings.TrimSpace(out) == "" {
+			t.Fatalf("%s did not keep default session: exit=%d out=%q stderr=%q", tc.flag, code, out, errOut)
+		}
+	}
+
+	if code, out, errOut := runCLI(t, "--endpoint", ep, "--fresh=false", "--session", "issue45-named", "-c", "F45C=three"); code != 0 || out != "" {
+		t.Fatalf("fresh=false with explicit session: exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if code, out, errOut := runCLI(t, "--endpoint", ep, "--session", "issue45-named", "-c", `echo "${F45C:-missing}"`); code != 0 || strings.TrimSpace(out) != "three" {
+		t.Fatalf("explicit session lost: exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+
+	if code, _, _ := runCLI(t, "--endpoint", ep, "--fresh", "--session", "x", "-c", "echo x"); code != 2 {
+		t.Fatalf("--fresh --session should stay a usage error, got exit=%d", code)
+	}
+	if code, out, errOut := runCLI(t, "--endpoint", ep, "--fresh=false", "--status"); code != 0 || !strings.Contains(out, "pid=") {
+		t.Fatalf("--fresh=false with --status should work: exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+}
+
+func TestDetachChildArgsPreserveNormalizedInvocation(t *testing.T) {
+	got := detachChildArgs("echo", []string{"-l", "a b"},
+		map[string]bool{"endpoint": true, "timeout": true, "idle": true},
+		true, false, true, "sess", "ep", time.Second, time.Minute)
+	want := []string{"-c", "echo", "--json", "--session", "sess", "--endpoint", "ep",
+		"--timeout", "1s", "--idle", "1m0s", "--", "-l", "a b"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("child args = %q, want %q", got, want)
+	}
+	if strings.Contains(fmt.Sprint(got), "--fresh") {
+		t.Fatalf("fresh=false must not pass --fresh: %q", got)
+	}
+	got = detachChildArgs("echo", []string{"-dash"}, map[string]bool{}, false, true, false,
+		"", "ep", time.Second, time.Minute)
+	want = []string{"-c", "echo", "--fresh", "--", "-dash"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("fresh child args = %q, want %q", got, want)
 	}
 }
