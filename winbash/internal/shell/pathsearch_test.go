@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"winbash/internal/builtins"
+	"winbash/internal/gitroot"
 	"winbash/internal/winpath"
 )
 
@@ -112,7 +113,9 @@ func useFakeGitBashUsrBin(t *testing.T) string {
 	}
 	old := gitBashUsrBinProbe
 	t.Cleanup(func() { gitBashUsrBinProbe = old })
-	gitBashUsrBinProbe = &gitBashProbe{static: []string{usrBin}}
+	p := gitroot.New()
+	p.Static = []string{usrBin}
+	gitBashUsrBinProbe = p
 	return usrBin
 }
 

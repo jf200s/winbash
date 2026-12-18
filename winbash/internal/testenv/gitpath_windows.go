@@ -7,9 +7,9 @@ import (
 	"testing"
 )
 
-// GitWhereCP936 在 CP936 环境中隔离 where.exe 的搜索范围。
+// GitPathCP936 在 CP936 环境中把 PATH 隔离到中文目录夹具。
 // 两个探测包共用同样的测试环境。仅限非并行测试,不得执行夹具中的占位文件。
-func GitWhereCP936(t *testing.T) (systemDir, usrBin string) {
+func GitPathCP936(t *testing.T) (systemDir, usrBin string) {
 	t.Helper()
 	kernel := syscall.NewLazyDLL("kernel32.dll")
 	oem, _, _ := kernel.NewProc("GetOEMCP").Call()
@@ -28,10 +28,10 @@ func GitWhereCP936(t *testing.T) (systemDir, usrBin string) {
 		t.Skip("找不到 SystemRoot")
 	}
 	systemDir = filepath.Join(systemRoot, "System32")
-	if _, err := os.Stat(filepath.Join(systemDir, "where.exe")); err != nil {
-		t.Skipf("找不到系统 where.exe: %v", err)
+	if st, err := os.Stat(systemDir); err != nil || !st.IsDir() {
+		t.Skipf("找不到 System32 目录: %v", err)
 	}
-	// where 也会搜索当前目录。使用空的临时工作目录以排除宿主仓库里的同名文件。
+	// 使用空的临时工作目录以排除宿主仓库里的同名文件。
 	base := t.TempDir()
 	t.Chdir(base)
 	root := filepath.Join(base, "工具", "Git")
@@ -52,8 +52,8 @@ func GitWhereCP936(t *testing.T) (systemDir, usrBin string) {
 	return systemDir, usrBin
 }
 
-// SameFixturePath 比较夹具中的绝对路径。TEMP 可能用 8.3 短名，where.exe
-// 则返回长名；只有实际指向同一目录或文件才算命中。
+// SameFixturePath 比较夹具中的绝对路径。TEMP 可能用 8.3 短名，PATH 或注册表
+// 可能给长名；只有实际指向同一目录或文件才算命中。
 func SameFixturePath(got, want string) bool {
 	if !filepath.IsAbs(got) || !filepath.IsAbs(want) {
 		return false

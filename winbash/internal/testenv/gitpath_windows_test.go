@@ -21,7 +21,7 @@ func TestSameFixturePath(t *testing.T) {
 	}
 }
 
-// 这里不依赖 CP936。只有本项需要真实短名，不能因此跳过两个 where.exe 验收用例。
+// 这里不依赖 CP936。只有本项需要真实短名，不能因此跳过两个中文路径探测验收用例。
 func TestSameFixturePathShortName(t *testing.T) {
 	long := t.TempDir()
 	p, err := syscall.UTF16PtrFromString(long)

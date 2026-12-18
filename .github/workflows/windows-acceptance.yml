@@ -115,7 +115,7 @@ jobs:
           retention-days: 14
 
   cp936-oem:
-    name: OEM CP936 + real where.exe acceptance
+    name: OEM CP936 + Chinese Git path acceptance
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
@@ -139,7 +139,7 @@ jobs:
           set -e
           cat acceptance/smoke-cp936.txt
           if [ "$rc" -eq 0 ]; then
-            echo "oem-cp936: RAN PASS (real where.exe + CP936 fixtures)" | tee acceptance/matrix-cp936.txt
+            echo "oem-cp936: RAN PASS (direct PATH traversal + CP936 fixtures)" | tee acceptance/matrix-cp936.txt
           elif grep -q "需要 OEM CP936" acceptance/smoke-cp936.txt; then
             echo "oem-cp936: SKIP/UNVERIFIED (runner OEM CP 不是 936；需在原生 CP936 Windows 上运行 smoke-cp936.sh)" | tee acceptance/matrix-cp936.txt
           else
