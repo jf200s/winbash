@@ -552,7 +552,7 @@ func (s *Session) needsOurWhich(name string) bool {
 		return false
 	}
 	// 进程 PATH 里没有,但我们的搜索路径(Git Bash 的 usr\bin + 真 PATH)里有。
-	// 走 locate 单入口,与判层/执行共享同一次扫描(以及负缓存);对这里的判定
+	// 走 locate 单入口,与判层/执行共享同一次扫描;对这里的判定
 	// 语义无影响 —— locate 调的就是同一个 Which,miss 也照样答"不归我们管"。
 	if lay, _ := locate(name, s.searchPath()); lay == layerPath {
 		return true
@@ -858,7 +858,7 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 		}
 		abs, ok = builtins.Which(target, s.searchPath())
 	} else {
-		// 裸名字:locate 那一次扫描的结果直接带走(含负缓存判出的 miss)。
+		// 裸名字:locate 那一次扫描的结果直接带走。
 		abs, ok = preAbs, preOK
 	}
 	if !ok {
