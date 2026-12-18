@@ -126,11 +126,16 @@ type Conn struct {
 // 权限不足 —— 这些失败在 cmd.Start() 时都看不出来,只有真的问一句才知道。
 // 让 Start 返回错误,调用方就不必为「一个永远不会回话的引擎」写兜底。
 func Start() (*Conn, error) {
-	return startContext(context.Background())
+	return StartContext(context.Background())
 }
 
-// ctx 只约束握手；交付给会话之后，引擎的生命周期不再受它影响。
-func startContext(parent context.Context) (*Conn, error) {
+// StartContext starts the engine using the caller's deadline for the handshake
+// only. Once the handshake succeeds the resident process is detached from ctx;
+// a cancelled request must not poison the next request.
+func StartContext(parent context.Context) (*Conn, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	if err := parent.Err(); err != nil {
 		return nil, err
 	}
@@ -170,9 +175,9 @@ func startContext(parent context.Context) (*Conn, error) {
 		stderr: tail,
 	}
 
-	ctx, cancel := context.WithTimeout(parent, startBudget)
+	handshakeCtx, cancel := context.WithTimeout(parent, startBudget)
 	defer cancel()
-	if _, err := c.call(ctx, request{Op: "ping"}); err != nil {
+	if _, err := c.call(handshakeCtx, request{Op: "ping"}); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("pwsh: 握手失败(引擎没能起来): %w%s", err, tail.hint())
 	}
