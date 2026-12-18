@@ -248,7 +248,11 @@ func CheckProto(what string, got int) error {
 }
 
 // WriteMessage 写出 4 字节小端长度头,再写 payload。
+// 空帧与超限帧在写端就拒绝，与读端契约保持一致。
 func WriteMessage(w io.Writer, payload []byte) error {
+	if len(payload) == 0 {
+		return fmt.Errorf("ipc: bad frame length %d", 0)
+	}
 	if len(payload) > maxMessageBytes {
 		return fmt.Errorf("%w (%d bytes)", ErrPayloadTooLarge, len(payload))
 	}

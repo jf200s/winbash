@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -30,6 +31,155 @@ func TestReadMessageRejectsZeroLength(t *testing.T) {
 	buf.Write([]byte{0, 0, 0, 0})
 	if _, err := ReadMessage(&buf); err == nil {
 		t.Fatal("expected error for zero length")
+	}
+}
+
+func TestWriteMessageRejectsEmptyWithoutWriting(t *testing.T) {
+	var buf bytes.Buffer
+	err := WriteMessage(&buf, nil)
+	if err == nil {
+		t.Fatal("空 payload 必须被拒")
+	}
+	if !strings.Contains(err.Error(), "bad frame length 0") {
+		t.Fatalf("错误文本应与读端一致: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("空帧失败时不应写出字节: %d", buf.Len())
+	}
+	if err := WriteMessage(&buf, []byte{}); err == nil || buf.Len() != 0 {
+		t.Fatalf("零长度切片同样拒绝且不写: err=%v len=%d", err, buf.Len())
+	}
+}
+
+func TestReadMessageTruncatedFrames(t *testing.T) {
+	full := func(payload []byte) []byte {
+		var b bytes.Buffer
+		if err := WriteMessage(&b, payload); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}([]byte(`{"op":"run"}`))
+	for _, n := range []int{0, 1, 3, 4, 5, len(full) - 1} {
+		if _, err := ReadMessage(bytes.NewReader(full[:n])); err == nil {
+			t.Fatalf("截断到 %d 字节仍被接受", n)
+		}
+	}
+}
+
+func TestReadMessageTwoFramesSequentially(t *testing.T) {
+	var buf bytes.Buffer
+	first := []byte(`{"n":1}`)
+	second := []byte(`{"n":2}`)
+	if err := WriteMessage(&buf, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteMessage(&buf, second); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range [][]byte{first, second} {
+		got, err := ReadMessage(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("got %q want %q", got, want)
+		}
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("读完两帧后应无剩余: %d", buf.Len())
+	}
+}
+
+type discardCounter struct{ n int }
+
+func (w *discardCounter) Write(p []byte) (int, error) {
+	w.n += len(p)
+	return len(p), nil
+}
+
+func TestFrameLengthBoundary(t *testing.T) {
+	header := func(n uint32) []byte {
+		var hdr [4]byte
+		binary.LittleEndian.PutUint32(hdr[:], n)
+		return hdr[:]
+	}
+	if _, err := ReadFrameHeader(bytes.NewReader(header(maxMessageBytes))); err != nil {
+		t.Fatalf("上限长度头应被接受: %v", err)
+	}
+	if _, err := ReadFrameHeader(bytes.NewReader(header(maxMessageBytes + 1))); err == nil {
+		t.Fatal("上限+1 长度头必须被拒绝")
+	}
+
+	payload := bytes.Repeat([]byte{'x'}, maxMessageBytes)
+	var out discardCounter
+	if err := WriteMessage(&out, payload); err != nil {
+		t.Fatalf("恰好上限的帧应能写出: %v", err)
+	}
+	if out.n != 4+maxMessageBytes {
+		t.Fatalf("写出字节数=%d want %d", out.n, 4+maxMessageBytes)
+	}
+	if err := WriteMessage(&out, append(payload, 'x')); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("超限一字节必须返回 ErrPayloadTooLarge: %v", err)
+	}
+	if out.n != 4+maxMessageBytes {
+		t.Fatalf("超限失败不应写出字节: %d", out.n)
+	}
+
+	got, err := ReadMessage(io.MultiReader(bytes.NewReader(header(maxMessageBytes)),
+		bytes.NewReader(payload)))
+	if err != nil {
+		t.Fatalf("恰好上限的帧应能读回: %v", err)
+	}
+	if len(got) != maxMessageBytes || got[0] != 'x' || got[len(got)-1] != 'x' {
+		t.Fatalf("边界 payload 损坏: len=%d", len(got))
+	}
+}
+
+func TestProtocolJSONRoundTrips(t *testing.T) {
+	req := Request{
+		Proto:     ProtoVersion,
+		Token:     "tok",
+		Op:        "run",
+		Script:    "echo 中文\n\ttab\x00nul",
+		Cwd:       `C:\目录 空格`,
+		JSON:      true,
+		StrictCwd: true,
+		StdinMode: StdinStream,
+		StdinLen:  StdinUntilEOF,
+		TimeoutMS: 1234,
+		Fresh:     true,
+		Session:   "build",
+		Args:      []string{"", "a b", `q"uote`, "参数"},
+	}
+	b, err := Encode(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotReq, err := DecodeRequest(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotReq, req) {
+		t.Fatalf("请求往返不一致:\n got=%+v\nwant=%+v", gotReq, req)
+	}
+	resp := Response{
+		Proto:  ProtoVersion,
+		OK:     true,
+		Out:    []byte{0, 0xff, 0xfe, 'A'},
+		Errors: []string{"e1", "错误"},
+		Exit:   7,
+		Auth:   true,
+	}
+	b, err = EncodeResponse(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotResp, err := DecodeResponse(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotResp, resp) {
+		t.Fatalf("响应往返不一致:\n got=%+v\nwant=%+v", gotResp, resp)
 	}
 }
 
