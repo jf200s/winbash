@@ -102,6 +102,11 @@ func Args(args ...string) Option { return func(r *ipc.Request) { r.Args = args }
 // ScriptBatch 顺序执行 Script 中的脚本数组，不能再把 stdin 转交给脚本。
 func ScriptBatch() Option { return func(r *ipc.Request) { r.Op = ipc.OpScriptBatch } }
 
+// ScriptBatchEnvelope 选择 --batch --batch-envelope 的版本化结果封套 op。
+func ScriptBatchEnvelope() Option {
+	return func(r *ipc.Request) { r.Op = ipc.OpScriptBatchEnvelope }
+}
+
 // StrictCwd 要求 daemon 验证当前目录绝对路径且进入成功后才执行脚本。
 func StrictCwd() Option { return func(r *ipc.Request) { r.StrictCwd = true } }
 
@@ -136,7 +141,7 @@ func RunTimeout(endpoint, script, cwd string, jsonOut bool, timeout, idle time.D
 	if err := ipc.ValidateSessionName(req.Session); err != nil {
 		return ipc.Response{Exit: 2, Errors: []string{"client: " + err.Error()}}, nil
 	}
-	if req.Op == ipc.OpScriptBatch && (len(req.Args) != 0 || req.JSON) {
+	if (req.Op == ipc.OpScriptBatch || req.Op == ipc.OpScriptBatchEnvelope) && (len(req.Args) != 0 || req.JSON) {
 		return ipc.Response{Exit: 2, Errors: []string{"client: --batch 不接受 --json 或位置参数"}}, nil
 	}
 	if req.Op == ipc.OpJSONBatch && len(req.Args) > 0 {
@@ -1218,12 +1223,16 @@ func runLocal(req ipc.Request, timeout time.Duration) (ipc.Response, error) {
 	var errs []string
 	if req.Op == ipc.OpJSONBatch {
 		out, exit, errs = sess.RunJSONBatch(ctx, req.Script)
-	} else if req.Op == ipc.OpScriptBatch {
+	} else if req.Op == ipc.OpScriptBatch || req.Op == ipc.OpScriptBatchEnvelope {
 		scripts, err := scriptbatch.Parse(req.Script)
 		if err != nil {
 			return ipc.Response{Exit: 2, Errors: []string{"client: " + err.Error()}}, nil
 		}
-		out, exit, errs = scriptbatch.Run(ctx, scripts, sess.Run)
+		if req.Op == ipc.OpScriptBatchEnvelope {
+			out, exit, errs = scriptbatch.RunEnvelope(ctx, scripts, sess.Run)
+		} else {
+			out, exit, errs = scriptbatch.Run(ctx, scripts, sess.Run)
+		}
 	} else {
 		out, exit, errs = sess.RunArgs(ctx, req.Script, req.Args, req.JSON)
 	}

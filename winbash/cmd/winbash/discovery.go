@@ -66,6 +66,7 @@ type capabilityReport struct {
 var capabilityFeatures = []string{
 	"args",
 	"batch",
+	"batch-envelope",
 	"capabilities",
 	"detach",
 	"endpoint",

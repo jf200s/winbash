@@ -118,11 +118,131 @@ func parseHex4(s string) (uint16, bool) {
 	return v, true
 }
 
+const (
+	// EnvelopeVersion 是 --batch --batch-envelope 输出封套的 schema 版本。
+	EnvelopeVersion = 1
+
+	// 封套终止原因：completed 表示全部脚本已执行完；其余表示提前停止。
+	ReasonCompleted      = "completed"
+	ReasonCancelled      = "cancelled"
+	ReasonResultOverflow = "result_overflow"
+	ReasonResultMissing  = "result_missing"
+)
+
+// Envelope 是 --batch --batch-envelope 的版本化结果封套。
+//
+// results 只包含已拿到完整结果的记录，completed_count == len(results)。
+// stopped_at 是停止发生处的 0 基下标（全部完成时为 null）：
+//   - execution_uncertain=true：stopped_at 这一条已经启动，但结果缺失（取消/超限/编码失败），
+//     副作用可能已经发生；
+//   - execution_uncertain=false：stopped_at 这一条尚未启动；其后所有下标都确定未执行。
+//
+// failed_index 指向 results 中第一条非零退出码，first_exit 是它的退出码（没有非零为 0）。
+type Envelope struct {
+	Version            int      `json:"version"`
+	TotalCount         int      `json:"total_count"`
+	CompletedCount     int      `json:"completed_count"`
+	StoppedAt          *int     `json:"stopped_at"`
+	Reason             string   `json:"reason"`
+	Detail             string   `json:"detail,omitempty"`
+	ExecutionUncertain bool     `json:"execution_uncertain"`
+	FirstExit          int      `json:"first_exit"`
+	FailedIndex        *int     `json:"failed_index"`
+	Results            []result `json:"results"`
+}
+
 type result struct {
 	Exit   int      `json:"exit"`
 	Stdout *string  `json:"stdout"`
 	Binary string   `json:"stdout_base64,omitempty"`
 	Errors []string `json:"errors"`
+}
+
+// RunEnvelope 与 Run 同样顺序执行脚本，但输出带版本和进度的单个 JSON 对象。
+// 旧数组模式（Run）的字节输出保持不变。停止时保留此前已完成的 results，
+// 而不是像旧模式那样整批输出为空；未执行与结果缺失由 stopped_at /
+// execution_uncertain / completed_count 明确区分。
+func RunEnvelope(ctx context.Context, scripts []string, run func(context.Context, string, bool) (string, int, []string)) (string, int, []string) {
+	env := Envelope{
+		Version:    EnvelopeVersion,
+		TotalCount: len(scripts),
+		Results:    make([]result, 0, len(scripts)),
+	}
+	used := 1 // 与旧 Run 的 '[' 预算口径一致，已编码 results 字节数（含分隔逗号）
+
+	stop := func(reason, detail string, at int, uncertain bool) (string, int, []string) {
+		idx := at
+		env.StoppedAt = &idx
+		env.Reason = reason
+		env.Detail = detail
+		env.ExecutionUncertain = uncertain
+		env.CompletedCount = len(env.Results)
+		b, err := json.Marshal(env)
+		if err != nil {
+			return "", 1, []string{"--batch: 结果封套编码失败: " + err.Error()}
+		}
+		return string(b), 1, []string{"--batch: " + detail}
+	}
+
+	for i, script := range scripts {
+		if err := ctx.Err(); err != nil {
+			return stop(ReasonCancelled, fmt.Sprintf("在第 %d 条前取消: %v", i+1, err), i, false)
+		}
+		out, code, errs := run(ctx, script, false)
+		if err := ctx.Err(); err != nil {
+			return stop(ReasonCancelled, fmt.Sprintf("第 %d 条已取消: %v", i+1, err), i, true)
+		}
+		if errs == nil {
+			errs = []string{}
+		}
+
+		remain := maxOutput - used - 1
+		if i != 0 {
+			remain--
+		}
+		overflowDetail := fmt.Sprintf("执行到第 %d 条后结果超过 8 MiB，停止执行；该条可能已执行但结果缺失，后续条未执行，已发生的副作用不会回滚", i+1)
+		if len(out) > remain {
+			return stop(ReasonResultOverflow, overflowDetail, i, true)
+		}
+		size := len(out)
+		for _, e := range errs {
+			size += len(e) + 2
+			if size > remain {
+				return stop(ReasonResultOverflow, overflowDetail, i, true)
+			}
+		}
+		item := result{Exit: code, Errors: errs}
+		if utf8.ValidString(out) {
+			item.Stdout = &out
+		} else {
+			item.Binary = base64.StdEncoding.EncodeToString([]byte(out))
+		}
+		b, err := json.Marshal(item)
+		if err != nil {
+			return stop(ReasonResultMissing, fmt.Sprintf("第 %d 条结果编码失败: %v；该条可能已执行但结果缺失，后续条未执行", i+1, err), i, true)
+		}
+		if len(b) > remain {
+			return stop(ReasonResultOverflow, overflowDetail, i, true)
+		}
+		if i != 0 {
+			used++
+		}
+		used += len(b)
+		env.Results = append(env.Results, item)
+		if env.FirstExit == 0 && code != 0 {
+			env.FirstExit = code
+			idx := i
+			env.FailedIndex = &idx
+		}
+	}
+
+	env.Reason = ReasonCompleted
+	env.CompletedCount = len(env.Results)
+	b, err := json.Marshal(env)
+	if err != nil {
+		return "", 1, []string{"--batch: 结果封套编码失败: " + err.Error()}
+	}
+	return string(b), env.FirstExit, nil
 }
 
 // Run 在同一个会话的队列内顺序执行。不把脚本拼接成一段源码，不重放已执行的项。
