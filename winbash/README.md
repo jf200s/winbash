@@ -629,6 +629,28 @@ daemon 会删除端口文件并**拒绝启动**(`--serve` 退出码 1,错误里�
   读取大整数时，下游 JSON 解析器也应使用支持整数精度的类型。
   **ANSI 色码**:`sanitizeCell` / `cellText` 每个单元格都过一遍 `StripANSI`
   —— 目前 pwsh 子进程用 `CREATE_NO_WINDOW`、检测不到终端所以不会上色,但那是环境使然,不是保证。
+
+### 机器读取：TSV 与大整数的明确规则
+
+**给机器/脚本解析时优先用 `--json`**（整次调用输出一个 JSON 数组；`--json-batch` 输出单个版本化文档）。
+TSV 是面向人/AI 的固定列视图，不是可逆转义格式：
+
+| 项 | TSV（默认） | JSON（`--json`） |
+|---|---|---|
+| 行/列边界 | 一行一条记录，Tab 分列；列顺序由命令固定（`--json-batch` 等见对应小节） | 标准 JSON 转义；字符串里的 Tab/换行/控制字符原样可逆 |
+| 值里的 Tab / CR / LF | ② 层在渲染前统一替换为**一个空格**（`sanitizeCell`），不保留原始边界 | 保留原值（由 `encoding/json` 转义） |
+| ANSI 色码 | 出口前剥离（`StripANSI`） | 字符串值原样保留（不静默改值） |
+| 表头/对象键清洗后重名 | 同一批键按原始键排序，后出现者确定性追加 `#2`/`#3`…；取值始终按原始键查，不靠显示名往返 | 键名原样保留，不碰撞 |
+| 数组（如多值/二进制） | 各元素先清洗再用一个空格连接，TSV 无法还原边界 | 保持 JSON 结构/类型 |
+| 大整数（含注册表 QWORD） | 直接输出十进制字面量，不经浮点舍入 | 输出 JSON **数字**字面量（不是字符串），保持现有类型；可超过 IEEE-754 安全整数 `2^53-1`（如 `18446744073709551615`） |
+
+- 读大整数时，下游 JSON 解析器必须支持整数精度（Go 用 `json.Decoder.UseNumber`，Python 用 `int`，
+  JavaScript 需 BigInt/无损解析库）；**不要**先解析成 `float64`/`Number` 再比较或写回。
+- 现有 TSV 输出格式**不静默改变**；本版也没有内置「可逆 TSV」模式。需要无损原值请走 `--json`；
+  若未来增加可逆 TSV，必须是显式 opt-in 的新接口，不能改变默认 TSV 文本和现有 JSON 类型。
+- 回归：`internal/winmgmt/common_test.go` 的 `TestTSVSanitizesWhileJSONPreservesExactValues`、
+  `TestRecordIntegerPrecision`、`TestTableOfDisambiguatesSanitizedHeaderCollisions`；
+  `output.TSV` 只做原样拼接，不承担清洗。
 - **退出码**:`0` 成功 · `1` 一般错误 · `2` 用法错误 · `126` 不可执行 · `127` 命令未找到。
 - **不认识的 flag 一律报错退出**,不会静默忽略。
 
