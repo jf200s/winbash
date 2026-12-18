@@ -59,6 +59,10 @@ func StripANSI(s string) string { return ansiRe.ReplaceAllString(s, "") }
 //
 // 列顺序由调用方固定给出,不由数据决定 —— 同一命令每次的输出列必须一致,
 // 这样 AI 才能写死第几列,而不是每轮重新推断。
+//
+// 本函数按传入字节原样拼接，不做转义或清洗；调用方负责保证 cell 不含 Tab/换行。
+// ② 层在渲染前做固定清洗（见 internal/winmgmt 的 sanitizeCell）。需要无损原值的
+// 机器读取请使用 JSON 输出，不要把 TSV 当作可逆转义格式。
 func TSV(header []string, rows [][]string, withHeader bool) string {
 	var b strings.Builder
 	if withHeader && len(header) > 0 {
