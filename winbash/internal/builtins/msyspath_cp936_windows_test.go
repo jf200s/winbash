@@ -4,21 +4,21 @@ import (
 	"path/filepath"
 	"testing"
 
+	"winbash/internal/gitroot"
 	"winbash/internal/testenv"
 )
 
-// 和搜索路径侧一样,只让真实 where.exe 参与动态探测。不借用本机已有的 Git。
-func TestMSYSMountsFindChineseGitViaWhereOnCP936(t *testing.T) {
-	_, usrBin := testenv.GitWhereCP936(t)
-	oldOutput, oldProbe := probeOutput, gitBashUsrBinProbe
-	t.Cleanup(func() { probeOutput, gitBashUsrBinProbe = oldOutput, oldProbe })
-	probeOutput = func(name string, args ...string) string {
-		if name != "where" {
-			return "" // 不查询真实 Git 安装、不执行夹具。
-		}
-		return oldOutput(name, args...)
-	}
-	gitBashUsrBinProbe = &gitBashProbe{dynamic: gitBashUsrBinDynamicCandidates}
+// 在真实 CP936 Windows 上用中文目录夹具走共享探测的 PATH 直遍历，
+// 验证 /usr/bin、/bin 与安装根映射；不查询真实 Git 安装、不执行夹具。
+func TestMSYSMountsFindChineseGitViaPathOnCP936(t *testing.T) {
+	_, usrBin := testenv.GitPathCP936(t)
+	old := gitBashUsrBinProbe
+	t.Cleanup(func() { gitBashUsrBinProbe = old })
+	p := gitroot.New()
+	p.Static = nil
+	p.Registry = nil
+	p.Output = nil
+	gitBashUsrBinProbe = p
 
 	root := filepath.Dir(filepath.Dir(usrBin))
 	for _, tc := range []struct{ path, want string }{

@@ -906,7 +906,7 @@ Windows 上的 `go test ./...` 全部成功后，另有 `coverage.out` 和按函
 ### Windows 验收分层矩阵
 
 普通 push/PR 的 `ci.yml` 仍只做 Windows x64 原生 vet/test/smoke + ARM64 交叉编译（仅编译，不运行）。
-原生 ARM64、OEM CP936/真实 `where.exe`、PowerShell MSI/MSIX、定向 `-race` 与带 seed 的 shuffled/重复测试
+原生 ARM64、OEM CP936/中文路径 Git 探测、PowerShell MSI/MSIX、定向 `-race` 与带 seed 的 shuffled/重复测试
 放在独立的 **Windows acceptance matrix** 工作流（`.github/workflows/windows-acceptance.yml`，仅手动/每周定时），
 每个 job 把结果和原始日志上传 artifact，并用明确标签区分，普通绿灯不冒充这些实测：
 
@@ -916,7 +916,7 @@ Windows 上的 `go test ./...` 全部成功后，另有 `coverage.out` 和按函
 | Windows ARM64 | `ci.yml` 只 `go build`；acceptance matrix 的原生 `windows-11-arm` 小套件 | 交叉构建 `COMPILE_ONLY`；原生 job `RAN`（runner 架构不符则 `SKIP/UNVERIFIED` 并失败） |
 | 定向 race | acceptance matrix：`go test -race ./internal/ipc ./internal/client ./internal/shell`（无 gcc 时记录） | `RAN PASS` 或 `UNVERIFIED (-race 需要 C 编译器)` |
 | shuffled + 重复测试 | acceptance matrix：`-shuffle=<seed> -count=5`（核心包）与 `./internal/procjob -count=20` | `RAN PASS` 并保留 `seed` 与日志 |
-| OEM CP936 + 真实 `where.exe` | acceptance matrix 的 `cp936-oem` job 跑 `smoke-cp936.sh` | 原生 CP936 `RAN PASS`；非 936 runner 明确 `SKIP/UNVERIFIED`（仍需真机 CP936 验收）；解码样本单独 `RAN PASS` |
+| OEM CP936 + 中文路径 Git 探测 | acceptance matrix 的 `cp936-oem` job 跑 `smoke-cp936.sh`（PATH 直遍历） | 原生 CP936 `RAN PASS`；非 936 runner 明确 `SKIP/UNVERIFIED`（仍需真机 CP936 验收）；解码样本单独 `RAN PASS` |
 | PowerShell MSI / MSIX | acceptance matrix 的 `powershell-channel` 矩阵 job，按实际安装渠道选择并置 PATH 后跑 `internal/pwsh` + `internal/winmgmt` | 安装渠道 `RAN PASS`；未安装渠道 `SKIP/UNVERIFIED`，不拿另一渠道冒充 |
 | Linux / macOS | 不适用（依赖 Windows API/服务/Job） | `NOT_APPLICABLE` |
 
@@ -928,10 +928,10 @@ Windows 上的 `go test ./...` 全部成功后，另有 `coverage.out` 和按函
 bash ./smoke-cp936.sh
 ```
 
-脚本先验证固定的 CP936 字节样本，再分别用系统 `where.exe` 验证命令搜索和 MSYS 挂载。
+脚本先验证固定的 CP936 字节样本，再用中文目录夹具分别验证共享 Git root 探测（PATH 直遍历）驱动的命令搜索和 MSYS 挂载。
 后两项在临时的 `工具\Git` 下创建占位文件，只做查找，不执行它们；不修改系统区域设置、控制台代码页或注册表。
 两项都会记录 OEM、调用方控制台输出代码页和系统 ACP；ACP 仅供诊断，并不参与猜码。
 
 - **验收通过**要求三项都实际 `PASS`。搜索路径首项必须是临时安装的 `usr\bin`，`/usr/bin`、`/bin` 和安装根映射也必须指向该安装。任一测试失败、未找到或 `SKIP`，脚本均以非零退出。
 - 普通 `go test ./...` 在 OEM 不是 936 或已有控制台且其输出代码页不是 936 时会跳过两项实测。仅切换控制台代码页不能代替 OEM CP936。其他 Windows 可单独运行 `go test ./internal/winprobe -run '^TestDecodeProbeOutput$' -count=1 -v`，但这只验证解码样本。
-- 如果手边已有装在中文目录的 Git for Windows，可另用 `where.exe git` 与 `reg query HKLM\SOFTWARE\GitForWindows /v InstallPath` 核对探测来源；如果是仅当前用户安装，把 `HKLM` 换成 `HKCU`。若标准安装目录先命中，不要把结果算作动态探测验证。
+- 如果手边已有装在中文目录的 Git for Windows，可另用 `where.exe git` 与 `reg query HKLM\SOFTWARE\GitForWindows /v InstallPath` 人工对照探测来源；winbash 自身不再调用 `where.exe`，注册表查询用 `RegGetValueW` 且只采信 `REG_SZ`。若是仅当前用户安装，把 `HKLM` 换成 `HKCU`。若标准安装目录先命中，不要把结果算作动态探测验证。

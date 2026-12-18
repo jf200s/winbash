@@ -18,5 +18,5 @@ check() {
 }
 
 check winprobe TestDecodeProbeOutput
-check shell TestBuildSearchPathFindsChineseGitViaWhereOnCP936
-check builtins TestMSYSMountsFindChineseGitViaWhereOnCP936
+check shell TestBuildSearchPathFindsChineseGitViaPathOnCP936
+check builtins TestMSYSMountsFindChineseGitViaPathOnCP936

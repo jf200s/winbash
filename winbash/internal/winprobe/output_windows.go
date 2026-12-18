@@ -32,6 +32,12 @@ var (
 func Output(name string, args ...string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
+	return OutputContext(ctx, name, args...)
+}
+
+// OutputContext is Output bounded by the caller's deadline. It is shared by the
+// Git root probe so its fallback command stays inside the total probe budget.
+func OutputContext(ctx context.Context, name string, args ...string) string {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	out, err := cmd.Output()
