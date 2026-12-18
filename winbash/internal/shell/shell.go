@@ -35,6 +35,11 @@ func dirOf(ctx context.Context) string {
 	return interp.HandlerCtx(ctx).Dir
 }
 
+// internalCommandVCmd 是 callGuard 改写 `command -v` 时使用的内部名字。
+// 含 NUL 字节,正常脚本/外部命令不可能提供同名命令;execHandler 在 locate
+// 之前直接分派给 builtins.CommandVCmd。
+const internalCommandVCmd = "\x00winbash-command-v"
+
 // 三个 base handler 在包初始化时装一次 —— 它们是 mvdan/sh 的默认真实实现,
 // 上面那三个包装器只做路径改写,其余全部委派回去。
 var (
@@ -367,6 +372,15 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 	// 走 ctx 而不是改 Builtin 的形状 —— Registry 里只有一种形状是它的价值所在。
 	ctx = builtins.WithSearchPath(ctx, s.searchPath())
 
+	// callGuard 把 `command -v` 改写成这个内部命令名;在这里直接分派,不把
+	// 内部名字暴露进用户可见的 ① 层 Registry。
+	if args[0] == internalCommandVCmd {
+		if code := builtins.CommandVCmd(ctx, hc.Dir, args[1:], hc.Stdout, hc.Stderr); code != 0 {
+			return interp.ExitStatus(code)
+		}
+		return nil
+	}
+
 	// locate 一次判定 + (裸名字)定位,(层, 绝对路径)一起带走 —— 判层与下面的
 	// runExternal 共享同一次 PATH 扫描,不再各扫一遍(见 locate 顶上的注释)。
 	lay, abs := locate(args[0], s.searchPath())
@@ -447,34 +461,20 @@ func (s *Session) callGuard(ctx context.Context, args []string) ([]string, error
 		return rew, nil
 	}
 
-	// `command -v X [X...]`:mvdan/sh 的原逻辑只查**进程 PATH** 与它自己的内建表 ——
-	// 于是对 winbash 自己的内建(`ls`)和只在 Git Bash usr\bin 里的工具(`sed`)都会说
-	// "没有"。AI 常写 `command -v X >/dev/null && …` 做存在性判断,这一误判是**静默**的。
-	//
-	// 判据必须覆盖**多名字**写法(`command -v a b`)。早先只写 `len(args)==3`,
-	// 于是多名字那条整条漏拦:实测 `command -v sed cat`(PATH 里没有 usr\bin 时)
-	// 无任何输出、exit 1,而 sed 与 cat 都跑得动 —— 调用方的 `&&` 会静默短路。
-	//
-	// 为什么是「全部都要我们插手才换」:CallHandler 只能返回**一条**命令的 argv,
-	// 没法把 `command -v a b` 拆成两条命令依次执行。所以只在这条命令**完全**用得上
-	// 我们的时候整体换成 `which a b`(它本来就吃多名字,输出形态也与 `command -v` 一致:
-	// ①/② 层报名字、③ 层报绝对路径)。
-	//
-	// 混合写法(既有内建又有 mvdan 自己答得对的,如 `command -v ls git`)只能**放行**
-	// —— 那样 ls 仍会被漏报。这是已知残余缺口,已记进 README:真要逐个判存在,
-	// 就分开写 `command -v ls && command -v git`。
+	// `command -v X [X...]`:逐个操作数解析函数、两套内建、② 层注册表与增强 PATH。
+	// 采用**全部命中**策略:全部都能解析才 exit 0,任一缺失即 exit 1,与名字顺序无关。
+	// 前导 `--` 作为选项终止符跳过;遇到其他以 - 开头的首参数时放行给 mvdan/sh,
+	// 保持它原本对非法选项 exit 2 的诊断。
 	if len(args) >= 3 && args[0] == "command" && args[1] == "-v" {
 		names := args[2:]
-		allOurs := true
-		for _, name := range names {
-			if !s.needsOurWhich(name) {
-				allOurs = false
-				break
+		if len(names) > 0 {
+			if names[0] == "--" {
+				names = names[1:]
+			} else if strings.HasPrefix(names[0], "-") {
+				return args, nil
 			}
 		}
-		if allOurs {
-			return append([]string{"which"}, names...), nil
-		}
+		return append([]string{internalCommandVCmd}, names...), nil
 	}
 
 	// `echo -en …`:mvdan/sh 的 echo 只认单个 -n/-e/-E,拿到组合会把整串当**文本**打印。
@@ -524,40 +524,6 @@ func normalizeCdInvocation(dir string, args []string) (fixed string, prefix []st
 		return "", nil, false
 	}
 	return fixed, prefix, true
-}
-
-// needsOurWhich 报告这个名字是不是「只有 winbash 认识」—— 即 mvdan/sh 的
-// `command -v` 必然答错的那几种。
-//
-// 三种:
-//  1. ① 层内建(`ls`/`cat`/`grep`/`which`):不在进程 PATH 里,mvdan/sh 会说"没有";
-//  2. ② 层内建(`svc`/`reg`/`ps`/`sys`/`pwsh`):同上;
-//  3. 只存在于 Git Bash `usr\bin` 里的工具(`sed`/`awk`/`find`…):宿主 PATH 不一定有它,
-//     而 winbash 的第 ③ 层能跑 —— 这也是「AI 写 `command -v sed && …` 却静默走 else」的根源。
-//
-// 其余一律返回 false,交给 mvdan/sh 自己答。这一条很关键:函数、别名、PATH 里的命令
-// 它答得对,我们把它们也换掉只会引入新语义(比如把函数名换成 which 就答"找不到")。
-func (s *Session) needsOurWhich(name string) bool {
-	if name == "" {
-		return false
-	}
-	if _, ok := builtins.Registry[name]; ok {
-		return true
-	}
-	if _, ok := winmgmt.Registry[name]; ok {
-		return true
-	}
-	// 进程 PATH 里有 → mvdan/sh 自己答得对,不插手。
-	if _, err := exec.LookPath(name); err == nil {
-		return false
-	}
-	// 进程 PATH 里没有,但我们的搜索路径(Git Bash 的 usr\bin + 真 PATH)里有。
-	// 走 locate 单入口,与判层/执行共享同一次扫描(以及负缓存);对这里的判定
-	// 语义无影响 —— locate 调的就是同一个 Which,miss 也照样答"不归我们管"。
-	if lay, _ := locate(name, s.searchPath()); lay == layerPath {
-		return true
-	}
-	return false
 }
 
 // splitEchoFlags 把 `echo -en` 这类**组合开关**拆成 `-e -n`。
