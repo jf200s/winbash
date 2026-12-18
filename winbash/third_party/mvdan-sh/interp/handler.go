@@ -86,6 +86,13 @@ type HandlerContext struct {
 	LastExitStatus int
 }
 
+// HasFunction reports whether name resolves to a shell function in this
+// runner. It is intentionally read-only and is provided for host integrations
+// which implement command-discovery builtins without evaluating user code.
+func (hc HandlerContext) HasFunction(name string) bool {
+	return hc.runner != nil && hc.runner.Funcs[name] != nil
+}
+
 // CallHandlerFunc is a handler which runs on every [syntax.CallExpr].
 // It is called once variable assignments and field expansion have occurred.
 // The context includes a [HandlerContext] value.

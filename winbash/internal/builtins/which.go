@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"mvdan.cc/sh/v3/interp"
+
 	"winbash/internal/errs"
 	"winbash/internal/winmgmt"
 	"winbash/internal/winpath"
@@ -288,6 +290,43 @@ func WhichCmd(ctx context.Context, cwd string, argv []string, out, errw io.Write
 		}
 		// 与 `which` / `command -v` 的惯例一致:找不到就非零。用 1 而不是 127 ——
 		// 这两个命令在真环境里报的是 1,而 AI 常拿退出码做存在性判断。
+		code = errs.ExitError
+	}
+	return code
+}
+
+// CommandVCmd is winbash's complete command-discovery implementation. The
+// mvdan command builtin only knows its own builtins and the host PATH, so a
+// mixed query such as `command -v ls git` used to silently omit winbash's ls.
+// Every operand is resolved independently; the command exits 1 if any operand
+// is missing, regardless of operand order.
+func CommandVCmd(ctx context.Context, _ string, argv []string, out, errw io.Writer) int {
+	if len(argv) > 0 && argv[0] == "--" {
+		argv = argv[1:]
+	}
+	if len(argv) == 0 {
+		return errs.ExitOK
+	}
+	hc := interp.HandlerCtx(ctx)
+	searchPath := SearchPathFrom(ctx)
+	code := errs.ExitOK
+	for _, name := range argv {
+		if name == "" {
+			code = errs.ExitError
+			continue
+		}
+		if hc.HasFunction(name) || interp.IsBuiltin(name) || IsBuiltin(name) {
+			fmt.Fprintln(out, name)
+			continue
+		}
+		if _, ok := winmgmt.Registry[name]; ok {
+			fmt.Fprintln(out, name)
+			continue
+		}
+		if p, ok := Which(name, searchPath); ok {
+			fmt.Fprintln(out, p)
+			continue
+		}
 		code = errs.ExitError
 	}
 	return code
