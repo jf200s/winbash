@@ -5,7 +5,7 @@ package shell
 //
 // 每条测试对应方案里的一条钉子:
 //   - 原复现(审计里 127 的那条)转绿          → TestSessionExportPATHMakesNewToolRunnable
-//   - 负缓存不挡新 PATH(键 = searchPath 串)  → TestSessionExportPATHInvalidatesNegativeCache
+//   - 新 PATH 下能看到新安装工具                → TestSessionExportPATHFindsToolInstalledAfterMiss
 //   - 子进程 env 拿到新 searchPath(usr\bin 前置)→ TestSessionExportPATHReachesChildEnv
 //   - unset PATH 的保守行为                    → TestSessionUnsetPATHKeepsSearchPathUsable
 //   - export 收紧后 usr\bin 仍然可定位          → TestSessionExportPATHStillFindsGitBashTools
@@ -71,25 +71,25 @@ func TestSessionExportPATHMakesNewToolRunnable(t *testing.T) {
 	}
 }
 
-// 负缓存(locate.go 的 locateMisses)键 = 完整 searchPath 串:PATH 一变、searchPath
-// 重派生,键就换了 —— 旧键里记过的 miss 不能挡住新 PATH 下的定位。
-func TestSessionExportPATHInvalidatesNegativeCache(t *testing.T) {
+// 每次定位都按当前 searchPath 重新扫描,不做跨请求负缓存:PATH 变化后
+// 新目录里的工具立即可见,旧 PATH 下的 miss 不能挡住新 PATH 的定位。
+func TestSessionExportPATHFindsToolInstalledAfterMiss(t *testing.T) {
 	bindir := filepath.Join(t.TempDir(), "bin")
 	s := NewSession()
 	defer s.Close()
 
-	// 第一步:同名工具还不存在,miss 记进负缓存(旧 searchPath 的键),判 ④ → 127。
+	// 第一步:同名工具还不存在,判 ④ → 127。
 	_, exit, _ := s.Run(context.Background(), "wb-negcache-probe-tool", false)
 	if exit != 127 {
 		t.Fatalf("首跑应当 127(④ 层),got %d", exit)
 	}
 
-	// 第二步:工具出现 + export 新目录。若负缓存仍按旧键挡路,这里还是 127。
+	// 第二步:工具出现 + export 新目录。
 	writeProbeTool(t, bindir, "wb-negcache-probe-tool", "negcache-probe-ok")
 	out, exit, errs := s.Run(context.Background(),
 		fmt.Sprintf(`export PATH="%s;$PATH" && wb-negcache-probe-tool`, bindir), false)
 	if exit != 0 {
-		t.Fatalf("export 新目录后仍被判 ④(负缓存挡住了新 PATH): exit=%d out=%q errs=%v", exit, out, errs)
+		t.Fatalf("export 新目录后仍被判 ④: exit=%d out=%q errs=%v", exit, out, errs)
 	}
 	if !strings.Contains(out, "negcache-probe-ok") {
 		t.Fatalf("输出不对: %q", out)
