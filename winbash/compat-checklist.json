@@ -1,0 +1,104 @@
+{
+  "schema": 1,
+  "scope": "固定 Bash/Windows 夹具上的 AI 命令白名单兼容清单；只覆盖已文档化行为，不追求复制 Bash 全部启动开关或后台语义。",
+  "fixture": {
+    "fixture.txt": "from-fixture\n"
+  },
+  "cases": [
+    {
+      "name": "args_positional_dollar0_dollar1",
+      "kind": "same",
+      "whitelist": "allow",
+      "script": "printf '%s|%s\\n' \"$0\" \"$1\"",
+      "args": ["prog", "a b"],
+      "stdin": "",
+      "opt_in": false,
+      "output_compatible": true,
+      "note": "位置参数按 $0/$1 原样绑定，空格不拆分；AI 可对白名单命令直接传参数。"
+    },
+    {
+      "name": "exit_code_and_stderr_passthrough",
+      "kind": "same",
+      "whitelist": "allow",
+      "script": "printf 'out\\n'; printf 'err\\n' >&2; exit 7",
+      "args": [],
+      "stdin": "",
+      "opt_in": false,
+      "output_compatible": true,
+      "note": "非零退出码与 stdout/stderr 原样保留；脚本失败不应被重写成 0。"
+    },
+    {
+      "name": "stdin_text_io",
+      "kind": "same",
+      "whitelist": "allow",
+      "script": "cat",
+      "args": [],
+      "stdin": "line1\nline2\n",
+      "opt_in": false,
+      "output_compatible": true,
+      "note": "stdin 逐字进入脚本、stdout 逐字返回，适合管道输入。"
+    },
+    {
+      "name": "cwd_fixture_read",
+      "kind": "same",
+      "whitelist": "allow",
+      "script": "cat fixture.txt",
+      "args": [],
+      "stdin": "",
+      "opt_in": false,
+      "output_compatible": true,
+      "note": "脚本在固定夹具 cwd 下读取相对路径文件，与真 Git Bash 一致。"
+    },
+    {
+      "name": "reject_ps_aux",
+      "kind": "rejected",
+      "whitelist": "deny",
+      "script": "ps aux",
+      "args": [],
+      "stdin": "",
+      "want_exit": 2,
+      "want_stderr_contains": "经典 ps 旗标",
+      "opt_in": false,
+      "output_compatible": true,
+      "note": "反例：经典 ps 旗标显式拒绝；白名单改用 ps 或 ps <名称>。"
+    },
+    {
+      "name": "reject_ls_recursive",
+      "kind": "rejected",
+      "whitelist": "deny",
+      "script": "ls -R",
+      "args": [],
+      "stdin": "",
+      "want_exit": 2,
+      "want_stderr_contains": "不认识的参数: -R",
+      "opt_in": false,
+      "output_compatible": true,
+      "note": "反例：ls -R 显式拒绝；需要递归路径时改写为 find . -type f。"
+    },
+    {
+      "name": "reject_background_amp",
+      "kind": "rejected",
+      "whitelist": "deny",
+      "script": "sleep 1 &",
+      "args": [],
+      "stdin": "",
+      "want_exit": 2,
+      "want_stderr_contains": "cmd &",
+      "opt_in": false,
+      "output_compatible": true,
+      "note": "反例：脚本内 cmd & 执行前整段拒绝；常驻需求用显式 --detach。"
+    },
+    {
+      "name": "difference_pwd_windows_path",
+      "kind": "difference",
+      "whitelist": "careful",
+      "script": "pwd",
+      "args": [],
+      "stdin": "",
+      "want_exit": 0,
+      "opt_in": false,
+      "output_compatible": true,
+      "note": "已知差异：winbash 的 pwd 返回 Windows 盘符路径（便于直接喂 Windows 工具），真 Git Bash 返回 /c/... 形式；白名单消费方不要假设 POSIX 形式。"
+    }
+  ]
+}

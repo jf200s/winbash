@@ -742,6 +742,21 @@ go test ./internal/shell/ -run '^$' -bench BenchmarkSessionRun -benchtime=200x
 与真 bash 相比的差异整表、连同测试覆盖档案(哪些差异有测试钉住、哪些只是弱覆盖),
 已原样搬到 **[已知差异与限制.md](已知差异与限制.md)**;下面保留会话状态与当前用法限制。
 
+### 可运行的 Bash 兼容清单
+
+兼容范围以 `compat-checklist.json` 为边界，而不是无限追平 Bash。清单用固定夹具目录、显式参数/stdin/cwd，
+逐条写明 AI 白名单用途的 `allow` / `deny` / `careful` 与 `same` / `rejected` / `difference`，并强制每条登记
+`opt_in` 与 `output_compatible` 两项验收字段（现有默认行为不得静默破坏兼容；新接口是否 opt-in 必须写明）。
+
+```powershell
+go test ./internal/shell -run '^TestBashCompatibilityChecklist$' -v
+```
+
+- `same`：与真 Git Bash 逐条比较退出码、stdout、stderr；覆盖参数 `$0/$1`、非零退出码/错误输出、stdin/stdout I/O、夹具 cwd 读取。
+- `rejected`：winbash 必须在执行前以 `exit 2` 拒绝并给出 stderr 原因（如 `ps aux`、`ls -R`、`cmd &`）。
+- `difference`：已文档化的差异（如 `pwd` 返回 Windows 盘符路径），同时断言当前形状与真 Git Bash 不同，防止清单悄悄过期。
+- 改动兼容面时同步更新清单和本文件；清单校验是普通 `go test ./...` 的一部分。
+
 ### 常见写法对照:哪些不能等价替换
 
 下面这些写法会报用法错(`exit 2`)。winbash 不提供 `--compat`,也不会自动改写命令。
