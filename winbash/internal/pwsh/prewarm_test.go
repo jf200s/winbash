@@ -13,8 +13,8 @@ func TestWarmSlotPending(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	})
-	if pid, failed := w.Status(); pid != 0 || failed {
-		t.Fatalf("握手尚未完成: pid=%d failed=%v", pid, failed)
+	if st := w.Status(); st.State != WarmStarting || st.PID != 0 {
+		t.Fatalf("握手尚未完成: %+v", st)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -34,10 +34,11 @@ func TestWarmSlotSingleOwner(t *testing.T) {
 	w := NewWarmSlot()
 	defer w.Close()
 	<-w.done
-	pid, failed := w.Status()
-	if pid <= 0 || failed {
-		t.Fatalf("预热失败: pid=%d failed=%v", pid, failed)
+	st := w.Status()
+	if st.State != WarmReady || st.PID <= 0 {
+		t.Fatalf("预热失败: %+v", st)
 	}
+	pid := st.PID
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if c, err := w.Take(ctx); err != context.Canceled || c != nil {
@@ -61,6 +62,9 @@ func TestWarmSlotSingleOwner(t *testing.T) {
 	close(owners)
 	if len(owners) != 1 {
 		t.Fatalf("同一引擎交给了 %d 个会话", len(owners))
+	}
+	if st := w.Status(); st.State != WarmClaimed || st.PID != 0 {
+		t.Fatalf("领取后不应再报预热 PID: %+v", st)
 	}
 	c := <-owners
 	defer c.Close()
