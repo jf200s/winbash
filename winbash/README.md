@@ -899,6 +899,23 @@ Windows 上的 `go test ./...` 全部成功后，另有 `coverage.out` 和按函
 依赖镜像要设 `GOPROXY=https://goproxy.cn,direct`(`proxy.golang.org` 在本机不通)。
 设计文档与实现计划在 `docs/superpowers/` 下。
 
+### Windows 验收分层矩阵
+
+普通 push/PR 的 `ci.yml` 仍只做 Windows x64 原生 vet/test/smoke + ARM64 交叉编译（仅编译，不运行）。
+原生 ARM64、OEM CP936/真实 `where.exe`、PowerShell MSI/MSIX、定向 `-race` 与带 seed 的 shuffled/重复测试
+放在独立的 **Windows acceptance matrix** 工作流（`.github/workflows/windows-acceptance.yml`，仅手动/每周定时），
+每个 job 把结果和原始日志上传 artifact，并用明确标签区分，普通绿灯不冒充这些实测：
+
+| 验收面 | 运行方式 | 记录标签 |
+|---|---|---|
+| Windows x64 原生（vet/test/smoke） | `ci.yml` push/PR 门禁 | `RAN`；失败即红 |
+| Windows ARM64 | `ci.yml` 只 `go build`；acceptance matrix 的原生 `windows-11-arm` 小套件 | 交叉构建 `COMPILE_ONLY`；原生 job `RAN`（runner 架构不符则 `SKIP/UNVERIFIED` 并失败） |
+| 定向 race | acceptance matrix：`go test -race ./internal/ipc ./internal/client ./internal/shell`（无 gcc 时记录） | `RAN PASS` 或 `UNVERIFIED (-race 需要 C 编译器)` |
+| shuffled + 重复测试 | acceptance matrix：`-shuffle=<seed> -count=5`（核心包）与 `./internal/procjob -count=20` | `RAN PASS` 并保留 `seed` 与日志 |
+| OEM CP936 + 真实 `where.exe` | acceptance matrix 的 `cp936-oem` job 跑 `smoke-cp936.sh` | 原生 CP936 `RAN PASS`；非 936 runner 明确 `SKIP/UNVERIFIED`（仍需真机 CP936 验收）；解码样本单独 `RAN PASS` |
+| PowerShell MSI / MSIX | acceptance matrix 的 `powershell-channel` 矩阵 job，按实际安装渠道选择并置 PATH 后跑 `internal/pwsh` + `internal/winmgmt` | 安装渠道 `RAN PASS`；未安装渠道 `SKIP/UNVERIFIED`，不拿另一渠道冒充 |
+| Linux / macOS | 不适用（依赖 Windows API/服务/Job） | `NOT_APPLICABLE` |
+
 ### 验收：中文路径下的 Git Bash 探测
 
 在已使用 OEM CP936 的 Windows 上，从 `winbash/` 的 Git Bash 运行：
