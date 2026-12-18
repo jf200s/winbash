@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
@@ -137,6 +138,100 @@ func TestRunCancelsAndFallsBack(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunPreservesLargeOutput(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	j := &testJob{assigned: make(chan struct{})}
+	cmd := fixture(ctx, "exit")
+	input := bytes.Repeat([]byte("x"), 1<<20)
+	cmd.Stdin = bytes.NewReader(input)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err, diag := run(ctx, cmd, func() (processJob, error) { return j, nil })
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 7 || diag != nil {
+		t.Fatalf("err=%v diag=%v", err, diag)
+	}
+	if !bytes.Equal(stdout.Bytes(), input) || stderr.String() != "notice" {
+		t.Fatalf("large output truncated: stdout=%d want=%d stderr=%q", stdout.Len(), len(input), stderr.String())
+	}
+}
+
+func TestRunCancellationBoundsOrphanedOutputDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	j := &testJob{assigned: make(chan struct{})}
+	cmd := fixture(ctx, "orphan")
+	in, inWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	defer inWrite.Close()
+	cmd.Stdin = in
+	outRead, outWrite := io.Pipe()
+	defer outRead.Close()
+	defer outWrite.Close()
+	cmd.Stdout = outWrite
+
+	type result struct {
+		err  error
+		diag error
+	}
+	done := make(chan result, 1)
+	go func() {
+		waitErr, diag := run(ctx, cmd, func() (processJob, error) { return j, nil })
+		done <- result{waitErr, diag}
+	}()
+	select {
+	case <-j.assigned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("command was not assigned to the test job")
+	}
+	if _, err := inWrite.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	var childPID int
+	if _, err := fmt.Fscanln(outRead, &childPID); err != nil {
+		t.Fatal(err)
+	}
+	child := findProcessByPID(childPID)
+	defer func() {
+		if child != nil {
+			_ = child.Kill()
+			_, _ = child.Wait()
+		}
+	}()
+
+	started := time.Now()
+	cancel()
+	select {
+	case got := <-done:
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("cancellation error = %v, want context.Canceled (diag=%v)", got.err, got.diag)
+		}
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("cancellation waited for orphaned output: %v", elapsed)
+		}
+		if got.diag == nil || !strings.Contains(got.diag.Error(), "未收尾") {
+			t.Fatalf("diag=%v; want bounded output drain diagnostic", got.diag)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation blocked on an orphaned output pipe")
+	}
+}
+
+func findProcessByPID(pid int) *os.Process {
+	if pid <= 0 {
+		return nil
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return nil
+	}
+	return p
 }
 
 func TestRunCancellationErrorMatchesContext(t *testing.T) {
