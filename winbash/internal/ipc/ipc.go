@@ -57,8 +57,12 @@ var ErrPayloadTooLarge = errors.New("ipc: payload too large")
 // 4 → 5 亦是:旧 daemon 不认识 args 字段,会当没写 —— 于是 `winbash -c 'echo $1' foo`
 // 里的 foo 被静默扔掉,而真 bash 把它绑成 $0。与 2 → 3 是同一个理由。
 //
+// 5 → 6 同样:旧 daemon 不认识 StrictCwd 字段,会当没写并在原目录执行 ——
+// 严格模式承诺「目录不可验证/无法进入就不运行脚本」,静默降级成在旧目录跑
+// 正是最危险的形态,所以要求两侧同时升级并由 CheckProto 响亮拒绝错配。
+//
 // 改动协议时把它 +1,并在两端的检查处同步更新说明。
-const ProtoVersion = 5
+const ProtoVersion = 6
 
 // ValidateSessionName 拒绝会让状态/错误输出产生歧义或注入终端控制序列的会话名。
 // 空串是默认会话，合法；校验放在 ipc 使 CLI、client 与 daemon 共用同一规则，
@@ -121,6 +125,11 @@ type Request struct {
 	Script string `json:"script"`
 	Cwd    string `json:"cwd"`
 	JSON   bool   `json:"json"`
+
+	// StrictCwd 要求 Cwd 是经过验证、实际可进入的绝对目录；验证失败时脚本不执行。
+	// 默认 false 保持旧交互行为（切目录失败仅提示，仍在原目录执行）。
+	// 旧 daemon 会忽略本字段，故 ProtoVersion 升到 6 响亮拒绝错配。
+	StrictCwd bool `json:"strict_cwd,omitempty"`
 
 	// StdinMode 标明这次请求的 stdin 走什么形态(取值见 StdinNone/StdinStream)。
 	// 空值等同 StdinNone —— 但既然要升版本,两端都应显式写上。
