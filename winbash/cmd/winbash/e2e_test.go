@@ -121,8 +121,16 @@ func benchEndpoint(t *testing.T) string {
 
 func runWinbash(t *testing.T, exe, endpoint string, args ...string) (string, int) {
 	t.Helper()
+	return runWinbashIn(t, "", exe, endpoint, args...)
+}
+
+func runWinbashIn(t *testing.T, dir, exe, endpoint string, args ...string) (string, int) {
+	t.Helper()
 	full := append([]string{"--endpoint", endpoint}, args...)
 	cmd := exec.Command(exe, full...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
@@ -130,7 +138,7 @@ func runWinbash(t *testing.T, exe, endpoint string, args ...string) (string, int
 	if ee, ok := err.(*exec.ExitError); ok {
 		code = ee.ExitCode()
 	} else if err != nil {
-		t.Fatalf("运行 %v: %v", full, err)
+		t.Fatalf("运行 %v (dir=%q): %v", full, dir, err)
 	}
 	return out.String(), code
 }
@@ -216,6 +224,57 @@ func TestDaemonIsReusedAcrossClientProcesses(t *testing.T) {
 //
 // 即使开了,断言也只有**量级**级别的一条 —— 用来抓"每条命令都新起一个 daemon"
 // 这种退化,而不是卡毫秒。
+type latencyWorkload struct {
+	name    string
+	dir     string
+	args    []string
+	wantOut string
+}
+
+func checkLatencyWorkload(w latencyWorkload, out string, code int) error {
+	if code != 0 {
+		return fmt.Errorf("退出码 %d(期望 0), stdout=%q", code, out)
+	}
+	if !strings.Contains(out, w.wantOut) {
+		return fmt.Errorf("stdout 未含期望 %q: %q", w.wantOut, out)
+	}
+	return nil
+}
+
+func verifyLatencyWorkload(t *testing.T, w latencyWorkload, out string, code int) {
+	t.Helper()
+	if err := checkLatencyWorkload(w, out, code); err != nil {
+		t.Fatalf("工作负载 %s 校验失败: %v", w.name, err)
+	}
+}
+
+func TestLatencyWorkloadValidationRejectsFailure(t *testing.T) {
+	w := latencyWorkload{name: "fixture", wantOut: "module bench-fixture"}
+	if err := checkLatencyWorkload(w, "module bench-fixture\n", 0); err != nil {
+		t.Fatalf("成功结果不应报错: %v", err)
+	}
+	if err := checkLatencyWorkload(w, "", 0); err == nil {
+		t.Fatal("夹具输出缺失必须被拒绝")
+	}
+	if err := checkLatencyWorkload(w, "module bench-fixture\n", 1); err == nil {
+		t.Fatal("非零退出码必须被拒绝")
+	}
+}
+
+func measureWorkload(t *testing.T, exe, endpoint string, n int, w latencyWorkload) []time.Duration {
+	t.Helper()
+	ds := make([]time.Duration, 0, n)
+	for i := 0; i < n; i++ {
+		start := time.Now()
+		out, code := runWinbashIn(t, w.dir, exe, endpoint, w.args...)
+		ds = append(ds, time.Since(start))
+		if err := checkLatencyWorkload(w, out, code); err != nil {
+			t.Fatalf("计时中工作负载 %s 第 %d 次失败: %v", w.name, i+1, err)
+		}
+	}
+	return ds
+}
+
 func TestEndToEndLatencyReport(t *testing.T) {
 	if os.Getenv("WINBASH_BENCH") == "" {
 		t.Skip("计时报告需要 WINBASH_BENCH=1(数字依赖机器负载)")
@@ -223,67 +282,119 @@ func TestEndToEndLatencyReport(t *testing.T) {
 
 	exe := buildWinbash(t)
 	endpoint := benchEndpoint(t)
+	fixture := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fixture, "go.mod"), []byte("module bench-fixture\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture, "fixture.txt"), []byte("alpha\nbeta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { runWinbash(t, exe, endpoint, "--stop") })
 
-	scripts := []string{
-		`echo ok`, `echo ok`, `echo ok`, `echo ok`, `echo ok`,
-		`echo ok`, `echo ok`, `echo ok`, `echo ok`, `echo ok`,
-		`ls`, `ls`,
-		`cat go.mod | grep module`,
-		`git --version`,
-		`svc status W32Time`,
+	echoW := latencyWorkload{name: "echo ok", dir: fixture, args: []string{"-c", "echo ok"}, wantOut: "ok"}
+	grepW := latencyWorkload{name: "fixture cat/grep", dir: fixture, args: []string{"-c", "cat go.mod | grep module"}, wantOut: "module bench-fixture"}
+	lsW := latencyWorkload{name: "fixture ls", dir: fixture, args: []string{"-c", "ls"}, wantOut: "go.mod"}
+	gitW := latencyWorkload{name: "git --version", dir: fixture, args: []string{"-c", "git --version"}, wantOut: "git version"}
+	pwshW := latencyWorkload{name: "warm pwsh", dir: fixture, args: []string{"-c", "pwsh -c 'Write-Output 42'"}, wantOut: "42"}
+	freshPwshW := latencyWorkload{name: "fresh pwsh", dir: fixture, args: []string{"--fresh", "-c", "pwsh -c 'Write-Output 42'"}, wantOut: "42"}
+
+	// 所有计时工作负载都先在计时外确认退出码与输出，失败即取消整份报告。
+	for _, w := range []latencyWorkload{echoW, grepW, lsW, gitW, pwshW, freshPwshW} {
+		out, code := runWinbashIn(t, w.dir, exe, endpoint, w.args...)
+		verifyLatencyWorkload(t, w, out, code)
+	}
+	// 夹具被删除时必须被同一校验识别（否则性能报告会在坏工作负载上出数字）。
+	missing := t.TempDir()
+	missingW := grepW
+	missingW.dir = missing
+	missingW.args = append([]string{"--fresh"}, grepW.args...)
+	out, code := runWinbashIn(t, missingW.dir, exe, endpoint, missingW.args...)
+	if err := checkLatencyWorkload(missingW, out, code); err == nil {
+		t.Fatal("夹具消失后校验仍通过，性能报告应在此时取消")
+	} else {
+		t.Logf("夹具消失校验（应取消报告）: %v", err)
 	}
 
-	// ---- 冷启:daemon 不在时的第一次调用(含 daemon 与 pwsh 引擎的启动)----
+	// ---- 冷启：daemon 不在时的第一次调用（启动 daemon 与会话）----
 	var cold []time.Duration
 	for i := 0; i < 3; i++ {
 		runWinbash(t, exe, endpoint, "--stop")
 		time.Sleep(300 * time.Millisecond)
 		start := time.Now()
-		runWinbash(t, exe, endpoint, "-c", "echo ok")
+		out, code := runWinbashIn(t, echoW.dir, exe, endpoint, echoW.args...)
 		cold = append(cold, time.Since(start))
+		verifyLatencyWorkload(t, echoW, out, code)
 	}
-	t.Logf("冷启(daemon 不在)          n=%d  p50=%s", len(cold), p50(cold))
+	t.Logf("冷启(daemon 不在)          n=%d  p50=%s  p95=%s", len(cold), p50(cold), p95(cold))
 
-	// ---- 稳态:daemon 已常驻 ----
-	runWinbash(t, exe, endpoint, "-c", "echo ok") // 预热
+	// ---- 首次 PowerShell：全新会话首次使用 ② 层（每个样本都新建会话）----
+	var firstPwsh []time.Duration
+	for i := 0; i < 3; i++ {
+		start := time.Now()
+		out, code := runWinbashIn(t, freshPwshW.dir, exe, endpoint, freshPwshW.args...)
+		firstPwsh = append(firstPwsh, time.Since(start))
+		verifyLatencyWorkload(t, freshPwshW, out, code)
+	}
+	t.Logf("首次 PowerShell(全新会话)  n=%d  p50=%s  p95=%s", len(firstPwsh), p50(firstPwsh), p95(firstPwsh))
 
-	base := measure(t, exe, endpoint, 60, func() []string { return []string{"-c", "echo ok"} })
-	t.Logf("① 层 echo ok(稳态)         n=%d  p50=%s  min=%s", len(base), p50(base), min(base))
+	// ---- 热请求：daemon 常驻、会话已有状态 ----
+	runWinbashIn(t, echoW.dir, exe, endpoint, echoW.args...) // 预热
 
-	layer2 := measure(t, exe, endpoint, 30, func() []string { return []string{"-c", "svc status W32Time"} })
-	t.Logf("② 层 svc status            n=%d  p50=%s", len(layer2), p50(layer2))
+	base := measureWorkload(t, exe, endpoint, 60, echoW)
+	t.Logf("① 层 echo ok(稳态)         n=%d  p50=%s  p95=%s  min=%s", len(base), p50(base), p95(base), min(base))
 
-	layer3 := measure(t, exe, endpoint, 30, func() []string { return []string{"-c", "git --version"} })
-	t.Logf("③ 层 git --version         n=%d  p50=%s", len(layer3), p50(layer3))
+	fixtureDs := measureWorkload(t, exe, endpoint, 20, grepW)
+	t.Logf("① 层 夹具 cat/grep         n=%d  p50=%s  p95=%s  min=%s", len(fixtureDs), p50(fixtureDs), p95(fixtureDs), min(fixtureDs))
 
-	// ---- pwsh 的对照:AI 现在的做法就是逐次调用它 ----
+	layer2 := measureWorkload(t, exe, endpoint, 20, pwshW)
+	t.Logf("② 层 热 pwsh               n=%d  p50=%s  p95=%s  min=%s", len(layer2), p50(layer2), p95(layer2), min(layer2))
+
+	layer3 := measureWorkload(t, exe, endpoint, 20, gitW)
+	t.Logf("③ 层 git --version         n=%d  p50=%s  p95=%s  min=%s", len(layer3), p50(layer3), p95(layer3), min(layer3))
+
+	// ---- pwsh 的对照：AI 现在的做法就是逐次调用它 ----
 	pwsh := findPwsh(t)
 	if pwsh == "" {
 		t.Log("找不到 pwsh,跳过对照")
 	} else {
 		pwshOne := measurePwsh(t, pwsh, 20)
-		t.Logf("pwsh -NoProfile 单条       n=%d  p50=%s", len(pwshOne), p50(pwshOne))
+		t.Logf("pwsh -NoProfile 单条       n=%d  p50=%s  p95=%s", len(pwshOne), p50(pwshOne), p95(pwshOne))
 	}
 
-	// ---- 批次:200 条混合命令 ----
+	// ---- 批吞吐：200 条混合命令（每条都校验退出码和输出）----
+	batchWorkloads := []latencyWorkload{
+		echoW, echoW, echoW, echoW, echoW,
+		echoW, echoW, echoW, echoW, echoW,
+		lsW, lsW, grepW, gitW, pwshW,
+	}
 	const n = 200
+	var batch []time.Duration
 	start := time.Now()
 	for i := 0; i < n; i++ {
-		runWinbash(t, exe, endpoint, "-c", scripts[i%len(scripts)])
+		w := batchWorkloads[i%len(batchWorkloads)]
+		cmdStart := time.Now()
+		out, code := runWinbashIn(t, w.dir, exe, endpoint, w.args...)
+		batch = append(batch, time.Since(cmdStart))
+		if err := checkLatencyWorkload(w, out, code); err != nil {
+			t.Fatalf("批次第 %d 条(%s)失败: %v", i+1, w.name, err)
+		}
 	}
 	winTotal := time.Since(start)
-	t.Logf("批次 %d 条混合(winbash)   total=%s  平均=%s/条", n, winTotal.Round(time.Millisecond), (winTotal / n).Round(time.Millisecond))
+	t.Logf("批次 %d 条混合(winbash)    total=%s  平均=%s/条  p50/条=%s  p95/条=%s", n,
+		winTotal.Round(time.Millisecond), (winTotal / n).Round(time.Millisecond), p50(batch), p95(batch))
 
 	if pwsh != "" {
 		const m = 20
-		start := time.Now()
+		pwshStart := time.Now()
 		for i := 0; i < m; i++ {
 			c := exec.Command(pwsh, "-NoProfile", "-Command", "echo ok")
-			c.Stdout, c.Stderr = io.Discard, io.Discard
-			c.Run()
+			var pwOut bytes.Buffer
+			c.Stdout, c.Stderr = &pwOut, &pwOut
+			if err := c.Run(); err != nil || strings.TrimSpace(pwOut.String()) != "ok" {
+				t.Fatalf("pwsh 基准调用失败: err=%v out=%q", err, pwOut.String())
+			}
 		}
-		per := time.Since(start) / m
+		per := time.Since(pwshStart) / m
 		t.Logf("pwsh 逐次调用              %d 条外推 %s(单条 %s)", n,
 			time.Duration(int64(per)*n).Round(time.Second), per.Round(time.Millisecond))
 		t.Logf("比值(批次总耗时)           约 %.1f×", float64(per*n)/float64(winTotal))
@@ -298,27 +409,19 @@ func TestEndToEndLatencyReport(t *testing.T) {
 	}
 }
 
-// measure 逐次跑同一个命令,返回每次的耗时。
-func measure(t *testing.T, exe, endpoint string, n int, args func() []string) []time.Duration {
-	t.Helper()
-	ds := make([]time.Duration, 0, n)
-	for i := 0; i < n; i++ {
-		start := time.Now()
-		runWinbash(t, exe, endpoint, args()...)
-		ds = append(ds, time.Since(start))
-	}
-	return ds
-}
-
 func measurePwsh(t *testing.T, pwsh string, n int) []time.Duration {
 	t.Helper()
 	ds := make([]time.Duration, 0, n)
 	for i := 0; i < n; i++ {
 		start := time.Now()
 		c := exec.Command(pwsh, "-NoProfile", "-Command", "echo ok")
-		c.Stdout, c.Stderr = io.Discard, io.Discard
-		c.Run()
+		var out bytes.Buffer
+		c.Stdout, c.Stderr = &out, &out
+		err := c.Run()
 		ds = append(ds, time.Since(start))
+		if err != nil || strings.TrimSpace(out.String()) != "ok" {
+			t.Fatalf("pwsh 基准第 %d 次失败: err=%v out=%q", i+1, err, out.String())
+		}
 	}
 	return ds
 }
@@ -903,6 +1006,19 @@ func p50(ds []time.Duration) time.Duration {
 	s := append([]time.Duration{}, ds...)
 	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
 	return s[len(s)/2].Round(time.Millisecond)
+}
+
+func p95(ds []time.Duration) time.Duration {
+	s := append([]time.Duration{}, ds...)
+	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+	idx := (len(s)*95+99)/100 - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(s) {
+		idx = len(s) - 1
+	}
+	return s[idx].Round(time.Millisecond)
 }
 
 func min(ds []time.Duration) time.Duration {
