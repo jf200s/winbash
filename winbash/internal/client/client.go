@@ -62,7 +62,7 @@ func (b *startupBackoff) next() time.Duration {
 // 进程(实测 ACL 里带着沙箱组)都能借 daemon 的身份执行命令。
 type endpointInfo struct {
 	addr  string
-	token string
+	token string // 每次 daemon 启动随机生成，同时充当实例代际标识
 }
 
 // Run 连上 endpoint 指向的 daemon 执行 script。
@@ -359,6 +359,15 @@ func oneShot(endpoint string, req ipc.Request, mustExist bool, timeout, idle tim
 			resp2, xerr2 := exchange(conn2, req, timeout)
 			conn2.Close()
 			if xerr2 == nil {
+				if resp2.Auth {
+					if !mayRetryAfterAuth(req) {
+						resp2.Errors = append(resp2.Errors,
+							"client: 鉴权失败,但本次请求带流式 stdin(已被消费),不能自动重发;"+
+								"请重新运行这条命令(命令本身未执行)")
+						return resp2, nil
+					}
+					return retryAfterAuthFailure(endpoint, req, timeout, idle, mustExist)
+				}
 				return resp2, nil
 			}
 			// 探活之后 daemon 恰好死了、或重发又碰上别的失败:门槛与第一次
@@ -371,7 +380,7 @@ func oneShot(endpoint string, req ipc.Request, mustExist bool, timeout, idle tim
 		}
 	}
 	// 探活失败(真死了,连 listener 都没了)或活着重发又瞬时失败:走原有路径。
-	forgetStaleEndpoint(endpoint, info.addr)
+	forgetStaleEndpoint(endpoint, info)
 	// 同样要带 deadAddr:删不掉的残留文件会让 ensureDaemon 把死地址再交回来。
 	info2, aerr := ensureDaemonExcept(endpoint, info.addr, idle)
 	if aerr != nil {
@@ -453,7 +462,7 @@ func dial(endpoint string, info endpointInfo, mustExist bool, idle time.Duration
 	// "读到了就信任",拿回来的还是刚才连不上的同一个地址 —— 两条命令之间
 	// 一步也没前进。带 deadAddr 进去,它才会真的重新 spawn 一个 daemon,
 	// 由新 daemon 的 WriteFile 覆盖写那份残留文件。
-	forgetStaleEndpoint(endpoint, info.addr)
+	forgetStaleEndpoint(endpoint, info)
 	info2, aerr := ensureDaemonExcept(endpoint, info.addr, idle)
 	if aerr != nil {
 		return nil, endpointInfo{}, aerr
@@ -466,29 +475,28 @@ func dial(endpoint string, info endpointInfo, mustExist bool, idle time.Duration
 	return conn, info2, nil
 }
 
-// forgetStaleEndpoint 只在端口文件**仍然指向 addr** 时才删它。
-//
-// 与 daemon 侧的 removeIfOwned 是同一个理由:这个窗口里可能有新 daemon 已经把
-// 文件改写成自己的地址了,照删不误会把新 daemon 变成"谁也找不到"的孤儿。
-func forgetStaleEndpoint(endpoint, addr string) {
-	b, err := os.ReadFile(endpoint)
+// forgetStaleEndpoint 只在端口文件**仍属于 failed 这一代实例**（地址与 token
+// 都一致）时才删它。只比地址不够：同一地址可能被新实例复用（或文件已被新 daemon
+// 改写），那时代际 token 已变，删掉会把新实例变成孤儿；也不只看第一行。
+func forgetStaleEndpoint(endpoint string, failed endpointInfo) {
+	cur, err := readEndpoint(endpoint)
 	if err != nil {
 		return
 	}
-	first := strings.TrimSpace(strings.SplitN(strings.TrimSpace(string(b)), "\n", 2)[0])
-	if first == addr {
-		// 删不掉必须**说出来**:这个文件指着已经连不上的地址,留着它就会让
-		// 下一次调用先撞一次失败。原先 `_ = os.Remove(...)` 把它彻底吞掉,
-		// 使用者只看到"连接失败",无从知道是哪个文件在挡路。
-		// 恢复路径本身不会因为这次失败而失效(ensureDaemonExcept 会重新 spawn、
-		// 由新 daemon 覆盖写这个文件),但静默是另一回事 —— 本项目不静默做错事。
-		// NotExist 不算失败:目的(文件不在了)已经达到。
-		if err := os.Remove(endpoint); err != nil && !os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "winbash: 警告: 删不掉陈旧端口文件 %s(%v);"+
-				"它会继续指向连不上的 %s,恢复要靠新建的 daemon 覆盖写它"+
-				"(必要时手动删除,或 `icacls %s /grant:r <用户>:(R,W,D)`)\n",
-				endpoint, err, addr, endpoint)
-		}
+	if cur.addr != failed.addr || cur.token != failed.token {
+		return
+	}
+	// 删不掉必须**说出来**:这个文件指着已经连不上的地址,留着它就会让
+	// 下一次调用先撞一次失败。原先 `_ = os.Remove(...)` 把它彻底吞掉,
+	// 使用者只看到"连接失败",无从知道是哪个文件在挡路。
+	// 恢复路径本身不会因为这次失败而失效(ensureDaemonExcept 会重新 spawn、
+	// 由新 daemon 覆盖写这个文件),但静默是另一回事 —— 本项目不静默做错事。
+	// NotExist 不算失败:目的(文件不在了)已经达到。
+	if err := os.Remove(endpoint); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "winbash: 警告: 删不掉陈旧端口文件 %s(%v);"+
+			"它会继续指向连不上的 %s,恢复要靠新建的 daemon 覆盖写它"+
+			"(必要时手动删除,或 `icacls %s /grant:r <用户>:(R,W,D)`)\n",
+			endpoint, err, failed.addr, endpoint)
 	}
 }
 
@@ -525,7 +533,7 @@ func restoreEndpoint(endpoint string, info endpointInfo) {
 	if _, err := readEndpoint(endpoint); err == nil {
 		return
 	}
-	if err := os.WriteFile(endpoint, []byte(info.addr+"\n"+info.token+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(endpoint, ipc.EndpointContent(info.addr, info.token), 0o600); err != nil {
 		fmt.Fprintf(os.Stderr, "winbash: 警告: 端口文件 %s 写不回(%v);"+
 			"旧 daemon 仍在 %s 上服务,但下一次调用会重建一个新 daemon\n",
 			endpoint, err, info.addr)

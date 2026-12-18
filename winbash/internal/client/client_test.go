@@ -75,20 +75,21 @@ func TestReadEndpointRejectsEmptyFile(t *testing.T) {
 	}
 }
 
-// forgetStaleEndpoint 只在文件**仍指向 addr** 时才删 —— 否则会删掉新 daemon 的端口文件,
-// 把它变成"谁也找不到"的孤儿(与 daemon 侧 removeIfOwned 是同一个理由)。
-func TestForgetStaleEndpointOnlyRemovesItsOwnAddress(t *testing.T) {
-	t.Run("地址匹配就删", func(t *testing.T) {
+// forgetStaleEndpoint 只在文件**仍属于失败的那一代实例**（地址与 token 都一致）
+// 时才删 —— 否则会删掉新 daemon 的端口文件，把它变成"谁也找不到"的孤儿
+// （与 daemon 侧 removeIfOwnedInstance 是同一个理由）。
+func TestForgetStaleEndpointOnlyRemovesItsOwnGeneration(t *testing.T) {
+	t.Run("地址与 token 都匹配就删", func(t *testing.T) {
 		dir := t.TempDir()
 		ep := filepath.Join(dir, "wb.port")
 		if err := os.WriteFile(ep, []byte("127.0.0.1:1\ntok-old\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 
-		forgetStaleEndpoint(ep, "127.0.0.1:1")
+		forgetStaleEndpoint(ep, endpointInfo{addr: "127.0.0.1:1", token: "tok-old"})
 
 		if _, err := os.Stat(ep); !os.IsNotExist(err) {
-			t.Fatalf("地址匹配时应当删掉端口文件,stat err = %v", err)
+			t.Fatalf("实例匹配时应当删掉端口文件,stat err = %v", err)
 		}
 	})
 
@@ -100,7 +101,7 @@ func TestForgetStaleEndpointOnlyRemovesItsOwnAddress(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		forgetStaleEndpoint(ep, "127.0.0.1:1")
+		forgetStaleEndpoint(ep, endpointInfo{addr: "127.0.0.1:1", token: "tok-old"})
 
 		b, err := os.ReadFile(ep)
 		if err != nil {
@@ -111,8 +112,27 @@ func TestForgetStaleEndpointOnlyRemovesItsOwnAddress(t *testing.T) {
 		}
 	})
 
+	t.Run("同地址但 token 换代就不删", func(t *testing.T) {
+		dir := t.TempDir()
+		ep := filepath.Join(dir, "wb.port")
+		// 同一端口地址被新 daemon 复用（换代）：token 已不同，旧实例的清理绝不能删。
+		if err := os.WriteFile(ep, []byte("127.0.0.1:1\ntok-new\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		forgetStaleEndpoint(ep, endpointInfo{addr: "127.0.0.1:1", token: "tok-old"})
+
+		b, err := os.ReadFile(ep)
+		if err != nil {
+			t.Fatalf("换代后旧实例清理不该删新端点: %v", err)
+		}
+		if got := string(b); got != "127.0.0.1:1\ntok-new\n" {
+			t.Errorf("文件被改动了: %q", got)
+		}
+	})
+
 	t.Run("文件不存在也不能炸", func(t *testing.T) {
-		forgetStaleEndpoint(filepath.Join(t.TempDir(), "nope.port"), "127.0.0.1:1")
+		forgetStaleEndpoint(filepath.Join(t.TempDir(), "nope.port"), endpointInfo{addr: "127.0.0.1:1", token: "tok-old"})
 	})
 }
 

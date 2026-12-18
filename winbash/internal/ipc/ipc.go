@@ -319,6 +319,13 @@ func ReadMessage(r io.Reader) ([]byte, error) {
 	return ReadFramePayload(r, n)
 }
 
+// EndpointContent 是 daemon 发布的端口文件内容（地址行 + token 行）。
+// daemon 首次发布与 client 恢复缺失的端口文件都走这一个格式，避免两处写出的
+// 字节序列漂移；token 每次 daemon 启动重新随机，充当该实例的代际标识。
+func EndpointContent(addr, token string) []byte {
+	return []byte(addr + "\n" + token + "\n")
+}
+
 // Encode 把请求序列化成 JSON。
 func Encode(req Request) ([]byte, error) {
 	return json.Marshal(req)

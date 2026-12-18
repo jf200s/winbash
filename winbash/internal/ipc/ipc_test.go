@@ -11,6 +11,13 @@ import (
 	"testing"
 )
 
+func TestEndpointContentIsUnifiedTwoLineFormat(t *testing.T) {
+	got := EndpointContent("127.0.0.1:62615", "abc123")
+	if want := "127.0.0.1:62615\nabc123\n"; string(got) != want {
+		t.Fatalf("EndpointContent = %q, want %q", got, want)
+	}
+}
+
 func TestWriteReadMessageRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
 	payload := []byte(`{"script":"echo hi"}`)
