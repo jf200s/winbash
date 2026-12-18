@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,6 +34,39 @@ func holdHandle(t *testing.T, pid uint32) syscall.Handle {
 	return h
 }
 
+// pwshDistribution 按实际安装路径标记渠道，供验收记录区分 MSI/Store(MSIX)。
+func pwshDistribution(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	clean := strings.ToLower(filepath.Clean(path))
+	switch {
+	case strings.Contains(clean, `\windowsapps\`):
+		return "msix"
+	case strings.Contains(clean, `\program files\powershell\`),
+		strings.Contains(clean, `\program files (x86)\powershell\`):
+		return "msi"
+	default:
+		return "other"
+	}
+}
+
+type jobAcceptanceRecord struct {
+	host, channel, pwsh string
+	available           bool
+	inherited           bool
+	oldPreserved        bool
+	descendantSurvived  bool
+	degradation         string
+}
+
+func (r jobAcceptanceRecord) logf(t *testing.T) {
+	t.Helper()
+	t.Logf("job-acceptance: host=%s/%s go=%s channel=%s pwsh=%q available=%v inherited=%v old-request-child-preserved=%v descendant-survived-cancel=%v degradation=%q",
+		runtime.GOOS, runtime.GOARCH, runtime.Version(), r.channel, r.pwsh,
+		r.available, r.inherited, r.oldPreserved, r.descendantSurvived, r.degradation)
+}
+
 // 引擎串行完成第一帧后保留的独立进程，不得被第二帧的取消误杀。
 // 等到新进程已创建且取到真实句柄再取消，不依赖 pwsh 启动耗时。
 func TestPwshCancelOnlyCurrentDescendants(t *testing.T) {
@@ -50,6 +84,7 @@ $info.RedirectStandardError = $true
 $child = [Diagnostics.Process]::Start($info)
 `, quote(exe))
 	c := startConn(t)
+	channel := pwshDistribution(c.cmd.Path)
 	// 另持句柄：取消会在后台 Wait 并释放 cmd.Process，Dead 本身不能证明引擎真的退出。
 	engine, err := syscall.OpenProcess(syscall.SYNCHRONIZE|syscall.PROCESS_QUERY_INFORMATION, false, uint32(c.Pid()))
 	if err != nil {
@@ -96,7 +131,7 @@ $child = [Diagnostics.Process]::Start($info)
 			if err != nil || len(data) == 0 {
 				continue
 			}
-			pid, err := strconv.ParseUint(string(data), 10, 32)
+			pid, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 32)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -121,15 +156,29 @@ $child = [Diagnostics.Process]::Start($info)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if firstInherited && !inherited {
-			t.Error("首帧后代继承了 Job，第二帧后代却不在已启用的 Job 中")
+		// MSI 版 pwsh 的子进程继承当前 Job；Store/MSIX 版已知不继承。
+		// 若宿主行为变化，必须让验收失败并同步 README 与记录。
+		switch channel {
+		case "msi":
+			if !firstInherited || !inherited {
+				t.Fatalf("MSI pwsh 子进程应继承当前 Job: pwsh=%q first=%v current=%v", c.cmd.Path, firstInherited, inherited)
+			}
+		case "msix":
+			if firstInherited || inherited {
+				t.Fatalf("MSIX/Store pwsh 子进程不应继承当前 Job: pwsh=%q first=%v current=%v", c.cmd.Path, firstInherited, inherited)
+			}
+		}
+		if inherited != firstInherited {
+			t.Fatalf("同一引擎前后帧 Job 继承不一致: first=%v current=%v", firstInherited, inherited)
 		}
 	}
-	t.Logf("pwsh=%s, 首帧后代继承=%v, 本帧 Job 包含引擎=%v, 包含当前后代=%v",
-		c.cmd.Path, firstInherited, armed, inherited)
+	t.Logf("pwsh=%s, channel=%s, 首帧后代继承=%v, 本帧 Job 包含引擎=%v, 包含当前后代=%v",
+		c.cmd.Path, channel, firstInherited, armed, inherited)
 	cancel()
+	var finalErr error
 	select {
 	case err := <-done:
+		finalErr = err
 		if !errors.Is(err, context.Canceled) || !c.Dead() {
 			t.Fatalf("取消后引擎未失效: %v", err)
 		}
@@ -151,9 +200,33 @@ $child = [Diagnostics.Process]::Start($info)
 		t.Fatalf("之前成功帧的进程被误杀: %v %v", status, err)
 	}
 	// 未继承时，后代可能存活，也可能因宿主策略退出；由 holdHandle 用原句柄清理。
+	survived := false
 	if inherited {
 		if status, err := syscall.WaitForSingleObject(current, 3000); err != nil || status != syscall.WAIT_OBJECT_0 {
 			t.Fatalf("当前 Job 内的后代仍在运行: %v %v", status, err)
 		}
+	} else if armed {
+		if status, err := syscall.WaitForSingleObject(current, 300); err == nil && status == uint32(syscall.WAIT_TIMEOUT) {
+			survived = true
+		}
 	}
+	degradation := "none"
+	switch {
+	case !armed:
+		degradation = fmt.Sprintf("Job unavailable: %v", finalErr)
+	case channel == "msix" && !inherited:
+		degradation = "MSIX/Store pwsh children do not inherit the current Job; cancel only guarantees the engine exits"
+	case !inherited:
+		degradation = "pwsh children did not inherit the current Job; cancel only guarantees the engine exits"
+	}
+	record := jobAcceptanceRecord{
+		channel:            channel,
+		pwsh:               c.cmd.Path,
+		available:          armed,
+		inherited:          inherited,
+		oldPreserved:       true,
+		descendantSurvived: survived,
+		degradation:        degradation,
+	}
+	record.logf(t)
 }

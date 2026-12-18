@@ -1,11 +1,16 @@
 package procjob
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -107,4 +112,125 @@ func TestExternalCommandJob(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestControlledProcessInheritsCurrentJob 不依赖 PowerShell 渠道：用本测试程序
+// 作为受控子进程，直接断言当前 Job 的继承、终止以及 Job 外旧进程不被波及。
+func TestControlledProcessInheritsCurrentJob(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	old := fixture(ctx, "hold")
+	if err := old.Start(); err != nil {
+		t.Fatal(err)
+	}
+	oldHandle, err := syscall.OpenProcess(syscall.SYNCHRONIZE|syscall.PROCESS_QUERY_INFORMATION|syscall.PROCESS_TERMINATE, false, uint32(old.Process.Pid))
+	if err != nil {
+		_ = old.Process.Kill()
+		_ = old.Wait()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.TerminateProcess(oldHandle, 0)
+		_ = syscall.CloseHandle(oldHandle)
+		_ = old.Wait()
+	})
+
+	cmd := fixture(ctx, "wrapper")
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inR.Close()
+	defer inW.Close()
+	cmd.Stdin = inR
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+
+	job, err := newWindowsJob()
+	if err != nil {
+		t.Skipf("job-acceptance: host=%s/%s go=%s available=false degradation=%q", runtime.GOOS, runtime.GOARCH, runtime.Version(), err.Error())
+	}
+	defer job.close()
+	if err := job.assign(cmd.Process); err != nil {
+		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
+			t.Skipf("job-acceptance: host=%s/%s go=%s available=false degradation=%q", runtime.GOOS, runtime.GOARCH, runtime.Version(), err.Error())
+		}
+		t.Fatalf("把受控进程加入当前 Job 失败: %v", err)
+	}
+	var rootInJob bool
+	var rootErr error
+	if err := cmd.Process.WithHandle(func(h uintptr) {
+		rootInJob, rootErr = job.contains(h)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rootErr != nil || !rootInJob {
+		t.Fatalf("受控根进程应在当前 Job 内: in=%v err=%v", rootInJob, rootErr)
+	}
+
+	if _, err := inW.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	_ = inW.Close()
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("读取受控子进程 pid 失败: %v (stderr=%q)", err, stderr.String())
+	}
+	pid, err := strconv.ParseUint(strings.TrimSpace(line), 10, 32)
+	if err != nil {
+		t.Fatalf("受控子进程 pid 不合法 %q: %v", line, err)
+	}
+	childHandle, err := syscall.OpenProcess(syscall.SYNCHRONIZE|syscall.PROCESS_QUERY_INFORMATION|syscall.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.TerminateProcess(childHandle, 0)
+		_ = syscall.CloseHandle(childHandle)
+	})
+	var childInJob bool
+	var childErr error
+	childInJob, childErr = job.contains(uintptr(childHandle))
+	if childErr != nil || !childInJob {
+		t.Fatalf("受控后代应在当前可继承 Job 内: in=%v err=%v", childInJob, childErr)
+	}
+	if status, err := syscall.WaitForSingleObject(childHandle, 0); err != nil || status != uint32(syscall.WAIT_TIMEOUT) {
+		t.Fatalf("终止 Job 前受控后代应仍在运行: status=%v err=%v", status, err)
+	}
+
+	if err := job.terminate(); err != nil {
+		t.Fatalf("终止当前 Job 失败: %v", err)
+	}
+	if status, err := syscall.WaitForSingleObject(childHandle, 3000); err != nil || status != syscall.WAIT_OBJECT_0 {
+		t.Fatalf("终止 Job 后受控后代仍在运行: status=%v err=%v", status, err)
+	}
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- cmd.Wait() }()
+	waited = true
+	select {
+	case <-waitDone:
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("终止 Job 后受控根进程未退出")
+	}
+	if status, err := syscall.WaitForSingleObject(oldHandle, 0); err != nil || status != uint32(syscall.WAIT_TIMEOUT) {
+		t.Fatalf("Job 外的旧进程被误杀: status=%v err=%v", status, err)
+	}
+	t.Logf("job-acceptance: host=%s/%s go=%s probe=controlled-process channel=direct available=true inherited=true old-process-preserved=true degradation=%q",
+		runtime.GOOS, runtime.GOARCH, runtime.Version(), "none")
 }
