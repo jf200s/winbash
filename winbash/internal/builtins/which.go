@@ -10,6 +10,7 @@ import (
 
 	"winbash/internal/errs"
 	"winbash/internal/winmgmt"
+	"winbash/internal/winpath"
 )
 
 // defaultPathExt 是没有 PATHEXT 时的可执行扩展名顺序(与 cmd.exe 的默认值一致)。
@@ -31,7 +32,7 @@ func Which(cmd, searchPath string) (string, bool) {
 		return findExecutable(cmd, exts)
 	}
 
-	for _, dir := range filepath.SplitList(searchPath) {
+	for _, dir := range winpath.Split(searchPath) {
 		if dir == "" {
 			continue
 		}
@@ -88,7 +89,7 @@ func WhichAll(cmd, searchPath string) []string {
 		return nil
 	}
 	var hits []string
-	for _, dir := range filepath.SplitList(searchPath) {
+	for _, dir := range winpath.Split(searchPath) {
 		if dir == "" {
 			continue
 		}
@@ -321,11 +322,11 @@ func reportLayers(out, errw io.Writer, name, searchPath string) bool {
 		fmt.Fprintln(out, "② 内建      未命中")
 	}
 
-	// ③ 层:逐目录报。搜索顺序必须与 Which 一致(filepath.SplitList,按 PATH 顺序),
+	// ③ 层:逐目录报。搜索顺序必须与 Which 一致(按 PATH 顺序),
 	// 否则这份诊断会和真正的落点打架 —— 那比不诊断更坏。
 	exts := pathExts()
 	var dirs []string
-	for _, d := range filepath.SplitList(searchPath) {
+	for _, d := range winpath.Split(searchPath) {
 		if d != "" {
 			dirs = append(dirs, d)
 		}

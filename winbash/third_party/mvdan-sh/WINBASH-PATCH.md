@@ -2,7 +2,7 @@
 
 **来源**：`mvdan.cc/sh/v3 v3.14.1`（未经修改的上游源码，复制自 Go module cache）
 **为何进库**：`go.mod` 里有一条 `replace mvdan.cc/sh/v3 => ./third_party/mvdan-sh`。
-**补丁范围**：**七类改动** —— ① 两个内建选项（`interp/builtin.go`，外加 `interp/runner.go` 一处调用点，见 §1/§2）；② 一处错误分类修正（`interp/runner.go`，见 §3）；③ `cd` 与 `>&`/`<&` 的措辞对齐（`interp/builtin.go` + `interp/runner.go`，见 §4）；④ `>&-` 的写错误记账（`interp/runner.go` + `interp/builtin.go` + `interp/api.go`，见 §4 末）；⑤ fd 表（新增 `interp/fdtable.go` 整文件 + `interp/runner.go`/`interp/api.go`，见 §5）；⑥ 只读状态摘要（新增 `interp/runner_state.go`，见 §6）；⑦ 内部目录同步 API（`interp/api.go`，见 §7）。正文按 §1–§7 **七节**归档（③④ 同在 §4，因为 `runner.go`/`fdtable.go` 里的注释都写「见 §4」）。**量级是数百行**，不是“约 85 行”—— 仅 `interp/fdtable.go` 一个文件就是数百行；这里刻意不写精确行数，免得又过时。
+**补丁范围**：**八类改动** —— ① 两个内建选项（`interp/builtin.go`，外加 `interp/runner.go` 一处调用点，见 §1/§2）；② 一处错误分类修正（`interp/runner.go`，见 §3）；③ `cd` 与 `>&`/`<&` 的措辞对齐（`interp/builtin.go` + `interp/runner.go`，见 §4）；④ `>&-` 的写错误记账（`interp/runner.go` + `interp/builtin.go` + `interp/api.go`，见 §4 末）；⑤ fd 表（新增 `interp/fdtable.go` 整文件 + `interp/runner.go`/`interp/api.go`，见 §5）；⑥ 只读状态摘要（新增 `interp/runner_state.go`，见 §6）；⑦ 关联数组长度（`expand/param.go`，见 §7）；⑧ 内部目录同步 API（`interp/api.go`，见 §8）。正文按 §1–§8 **八节**归档（③④ 同在 §4，因为 `runner.go`/`fdtable.go` 里的注释都写「见 §4」）。**量级是数百行**，不是“约 85 行”—— 仅 `interp/fdtable.go` 一个文件就是数百行；这里刻意不写精确行数，免得又过时。
 
 ---
 
@@ -262,13 +262,22 @@ map，它必须变红）。上游测试同步改 **1 处**期望值：`interp/in
 为此运行探测脚本会触发 `EXIT`，查询就会改变会话。这里不执行脚本也不返回回调内容。
 回归见 `internal/daemon/option_status_test.go`。
 
-### 7. 内部目录同步 API
+### 7. 关联数组长度（`expand/param.go`）
+
+上游 v3.14.1 对 `${#m[@]}` / `${#m[*]}`（关联数组）会在 `varInd` 把值拼成一个字符串后
+把它当单元素，结果非空表恒报 1、空表报 0。补丁只在 `vr.Kind == Associative` 的
+`@`/`*` 长度分支改用 `len(vr.Map)`，空值键、删除键、索引数组和普通字符串长度保持原
+语义。回归见 `internal/shell/shell_test.go` 的关联数组长度用例、`corpus_test.go` 与
+`pbb_corpus_test.go` 的关联数组语料（均与真 Git Bash 对照）。
+
+### 8. 内部目录同步 API
 
 `interp/api.go` 新增 `(*Runner).ChangeDir(ctx, path) error`，供宿主应用可信的
 请求级工作目录：做存在/目录/可执行访问检查，同步 `Dir`、`PWD`、`OLDPWD`，但不解析
 或执行用户脚本、`cd` 函数/别名与 trap。winbash daemon 的 `req.Cwd` 走
 `Session.ChangeDir` 而不是临时运行 `cd '<path>'`。回归见
 `internal/shell/changedir_test.go` 与 `internal/daemon/stdin_cwd_test.go`。
+
 
 ## 验证
 
@@ -302,7 +311,9 @@ fd 表修掉。§5 的 fd 表行为在 `internal/shell/fdtable_test.go` 里与�
    新版若自带 fd 3+ 支持就把文件与 `Runner.fdTable` 相关字段一起删）、
    `ls third_party/mvdan-sh/interp/runner_state.go`（§6，若新版提供等价查询，
    同时改用它实现 `shell.Session.OptionState`）、
-   `grep -n 'func (r \\*Runner) ChangeDir' third_party/mvdan-sh/interp/api.go`（§7 的内部目录同步 API）；
+   `grep -n 'len(vr.Map)' third_party/mvdan-sh/expand/param.go`（§7 的关联数组长度，
+   若新版长度分支已经使用 `vr.Map` 则无需重打）、
+   `grep -n 'func (r \*Runner) ChangeDir' third_party/mvdan-sh/interp/api.go`（§8 的内部目录同步 API）；
 3. 如果上游已实现且行为一致，**删掉本补丁与 `replace` 行**，回到正常依赖；
 4. 跑 `go test ./... -count=1` 与 `smoke-gitbash.sh`，两者都必须绿。
 

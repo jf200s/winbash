@@ -12,6 +12,9 @@ func ForgetSession(endpoint, name string) error {
 	if name == "" {
 		return fmt.Errorf("client: 不能释放默认会话")
 	}
+	if err := ipc.ValidateSessionName(name); err != nil {
+		return fmt.Errorf("client: %w", err)
+	}
 	if inSession() {
 		return fmt.Errorf("client: 请在 winbash 会话外执行 --forget-session")
 	}

@@ -178,6 +178,27 @@ func TestPwshObjectOutputIsTSVWithSortedColumns(t *testing.T) {
 	}
 }
 
+func TestDecodeAnyAcceptsOneDocumentWithWhitespace(t *testing.T) {
+	for _, raw := range []string{`{"a":42}`, " \n\t[1,2,3]\r\n", `  "ok"  `, `42`} {
+		if _, err := decodeAny(raw); err != nil {
+			t.Fatalf("decodeAny(%q) returned error %v; want nil", raw, err)
+		}
+	}
+}
+
+func TestDecodeAnyRejectsTrailingContent(t *testing.T) {
+	for _, raw := range []string{
+		`{"a":42}{"b":7}`,
+		`{"a":42} trailing`,
+		`[1,2] [3]`,
+		`42 43`,
+	} {
+		if _, err := decodeAny(raw); err == nil {
+			t.Fatalf("decodeAny(%q) accepted more than one JSON document", raw)
+		}
+	}
+}
+
 func TestPwshScalarArrayIsOnePerLine(t *testing.T) {
 	conn := startTestPwsh(t)
 	out, errw, exit := runPwshCmd(t, conn, false, "-c", "1..3")

@@ -94,13 +94,28 @@ check "ls|head|wc 管链"     "3"     "$(wb -c 'ls | head -3 | wc -l' | tr -d ' 
 # 第一行必须是 total —— 脚本靠 `tail -n +2` 跳过它,少了就会吃掉第一条数据。
 check "ls -l 首行是 total"    "1"  "$(wb -c 'ls -l' | head -1 | grep -c '^total ' | tr -d ' ')"
 check "ls -l 至少 7 列"       "1"  "$(wb -c 'ls -l' | sed -n 2p | awk '{if (NF >= 7) print 1; else print 0}')"
-check "ls -l 单文件无 total"  "0"  "$(wb -c 'ls -l winbash.exe' | grep -c total | tr -d ' ')"
-check "ls 短格式无装饰"       "0"  "$(wb -c 'ls' | grep -c 'total\|rwx\|rw-' | tr -d ' ')"
+# 负向断言先验证命令成功且目标数据存在、列数完整，再检查不含某模式:
+# 直接 `wb ... | grep -c` 会把命令失败或空输出也数成 0 条匹配而假绿。
+ls_l_one="$(wb -c 'ls -l winbash.exe')"
+check "ls -l 单文件退出码"     "0"  "$?"
+check "ls -l 单文件 7 列"      "ok" "$(awk 'NR == 1 && NF >= 7 && $NF == "winbash.exe" { ok = 1 } END { if (ok) print "ok" }' <<< "$ls_l_one")"
+check "ls -l 单文件无 total"  "0"  "$(printf '%s\n' "$ls_l_one" | grep -c total | tr -d ' ')"
+ls_short="$(wb -c 'ls')"
+check "ls 退出码"             "0"  "$?"
+check "ls 列出 winbash.exe"   "1"  "$(printf '%s\n' "$ls_short" | grep -cx 'winbash.exe')"
+check "ls 短格式无装饰"       "0"  "$(printf '%s\n' "$ls_short" | grep -c 'total\|rwx\|rw-' | tr -d ' ')"
 check "svc list 三列"       "3"     "$(wb -c 'svc list --running' | head -1 | awk -F'\t' '{print NF}' | tr -d ' ')"
 
 echo "-- 第二类:值正确性(本项目的灵魂)"
 check "DWORD 是十进制 10"   "1"     "$(wb -c 'reg get "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" CurrentMajorVersionNumber' | grep -c '	10$')"
-check "输出里没有 0x"       "0"     "$(wb -c 'reg get "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"' | grep -c '0x')"
+reg_all="$(wb -c 'reg get "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"')"
+check "reg get 全值退出码" "0" "$?"
+check "reg get 全值三列" "ok" "$(awk -F'\t' '
+    NF != 3 || $1 == "" || $2 == "" { bad = 1 }
+    $1 == "SystemRoot" && $2 == "String" && $3 != "" { seen = 1 }
+    END { if (NR && !bad && seen) print "ok" }
+' <<< "$reg_all")"
+check "输出里没有 0x"       "0"     "$(printf '%s\n' "$reg_all" | grep -c '0x' | tr -d ' ')"
 check "内存是原始字节"      "1"     "$(wb -c 'sys mem' | grep -cE '^TotalBytes	[0-9]{9,}$')"
 # 只查「没有单位」会让命令失败、空输出也通过。单独取退出码,再校验每个卷的两列容量。
 disk="$(wb -c 'sys disk')"
@@ -110,9 +125,23 @@ check "sys disk 容量是原始字节" "ok" "$(awk -F'\t' '
     END { if (NR && !bad) print "ok" }
 ' <<< "$disk")"
 check "服务状态是可读词"    "1"     "$(wb -c 'svc status W32Time' | grep -cE '^W32Time	(Stopped|Running)	')"
-check "StartType 不是数字"  "0"     "$(wb -c 'svc list' | awk -F'\t' '{print $3}' | grep -cE '^[0-9]+$')"
+svc_all="$(wb -c 'svc list')"
+check "svc list 退出码" "0" "$?"
+check "svc list 三列且含 W32Time" "ok" "$(awk -F'\t' '
+    NF != 3 || $1 == "" || $2 == "" || $3 == "" { bad = 1 }
+    $1 == "W32Time" { seen = 1 }
+    END { if (NR && !bad && seen) print "ok" }
+' <<< "$svc_all")"
+check "StartType 不是数字"  "0"     "$(awk -F'\t' '{print $3}' <<< "$svc_all" | grep -cE '^[0-9]+$' | tr -d ' ')"
 check "ps 内存是纯字节数"   "1"     "$(wb -c 'ps pwsh' | head -1 | grep -cE '^[0-9]+	pwsh	[0-9]+$')"
-check "输出无 ANSI 色码"    "0"     "$(wb -c 'svc list --running' | grep -c $'\x1b')"
+svc_running="$(wb -c 'svc list --running')"
+check "svc list --running 退出码" "0" "$?"
+check "svc list --running 三列且为 Running" "ok" "$(awk -F'\t' '
+    NF != 3 || $1 == "" || $2 != "Running" || $3 == "" { bad = 1 }
+    { n++ }
+    END { if (n > 0 && !bad) print "ok" }
+' <<< "$svc_running")"
+check "输出无 ANSI 色码"    "0"     "$(printf '%s\n' "$svc_running" | grep -c $'\x1b' | tr -d ' ')"
 
 echo "-- 第三类:管道一致性(与同一台机器上的 bash 对比)"
 # 「同一台机器上的 bash」就是运行本脚本的那个 bash($BASH),不写死安装路径;
