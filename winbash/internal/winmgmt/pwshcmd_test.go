@@ -2,12 +2,14 @@ package winmgmt
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"winbash/internal/errs"
+	"winbash/internal/output"
 	"winbash/internal/pwsh"
 )
 
@@ -175,6 +177,112 @@ func TestPwshObjectOutputIsTSVWithSortedColumns(t *testing.T) {
 	out, _, _ = runPwshCmd(t, conn, false, "-c", `[ordered]@{Name="x";CPU=7}`, "--header")
 	if got := lines(out); len(got) != 2 || got[0] != "CPU\tName" {
 		t.Fatalf("带表头时首行应是列名: %q", out)
+	}
+}
+
+func TestTableOfUsesOriginalKeysAfterTSVSanitization(t *testing.T) {
+	v := map[string]any{
+		"A\tB": json.Number("42"),
+		"C":    json.Number("7"),
+	}
+	rows, header := tableOf(v)
+	if len(rows) != 1 || len(rows[0]) != 2 || rows[0][0] != "42" || rows[0][1] != "7" {
+		t.Fatalf("rows=%v header=%v; want both original values preserved", rows, header)
+	}
+	if len(header) != 2 || header[0] != "A B" || header[1] != "C" {
+		t.Fatalf("header=%q; want sanitized display names", header)
+	}
+}
+
+func TestTableOfSanitizesArrayKeysAndKeepsValues(t *testing.T) {
+	v := []any{
+		map[string]any{"A\tB": "v1", "C\rD": "v2"},
+		map[string]any{"C\rD": "v3", "E\nF": "v4"},
+	}
+	rows, header := tableOf(v)
+	wantHeader := []string{"A B", "C D", "E F"}
+	wantRows := [][]string{{"v1", "v2", ""}, {"", "v3", "v4"}}
+	if strings.Join(header, "|") != strings.Join(wantHeader, "|") {
+		t.Fatalf("header=%q, want %q", header, wantHeader)
+	}
+	if got := output.TSV(header, rows, true); got != "A B\tC D\tE F\nv1\tv2\t\n\tv3\tv4\n" {
+		t.Fatalf("rendered TSV=%q, want header/values aligned (rows=%v)", got, wantRows)
+	}
+}
+
+func TestTableOfDisambiguatesSanitizedHeaderCollisions(t *testing.T) {
+	v := map[string]any{
+		"A\tB": json.Number("1"),
+		"A\nB": json.Number("2"),
+		"A B":  json.Number("3"),
+	}
+	rows, header := tableOf(v)
+	if len(rows) != 1 || len(rows[0]) != 3 {
+		t.Fatalf("rows=%v header=%v", rows, header)
+	}
+	if header[0] != "A B" || header[1] != "A B#2" || header[2] != "A B#3" {
+		t.Fatalf("collision headers=%q, want [A B, A B#2, A B#3]", header)
+	}
+	if rows[0][0] != "1" || rows[0][1] != "2" || rows[0][2] != "3" {
+		t.Fatalf("collision values=%v, want [1 2 3] in raw-key order", rows[0])
+	}
+}
+
+func TestTableOfHeaderCollisionWithLiteralSuffixRemainsUnique(t *testing.T) {
+	v := map[string]any{
+		"A\tB":  "tab",
+		"A B":   "space",
+		"A B#2": "literal",
+	}
+	rows, header := tableOf(v)
+	seen := map[string]bool{}
+	for _, h := range header {
+		if seen[h] {
+			t.Fatalf("duplicate header %q in %q", h, header)
+		}
+		seen[h] = true
+	}
+	if len(rows[0]) != 3 || rows[0][0] != "tab" || rows[0][1] != "space" || rows[0][2] != "literal" {
+		t.Fatalf("values=%v header=%q", rows[0], header)
+	}
+}
+
+func TestRenderAnyHeaderModesKeepRawKeyOrder(t *testing.T) {
+	for _, tc := range []struct {
+		withHeader bool
+		want       string
+	}{
+		{false, "42\t7\n"},
+		{true, "A B\tC\n42\t7\n"},
+	} {
+		var out strings.Builder
+		if err := renderAny(`{"A\tB":42,"C":7}`, tc.withHeader, false, &out); err != nil {
+			t.Fatalf("renderAny(header=%v): %v", tc.withHeader, err)
+		}
+		if out.String() != tc.want {
+			t.Fatalf("renderAny(header=%v) = %q, want %q", tc.withHeader, out.String(), tc.want)
+		}
+	}
+}
+
+func TestDecodeAnyAcceptsOneDocumentWithWhitespace(t *testing.T) {
+	for _, raw := range []string{`{"a":42}`, " \n\t[1,2,3]\r\n", `  "ok"  `, `42`} {
+		if _, err := decodeAny(raw); err != nil {
+			t.Fatalf("decodeAny(%q) returned error %v; want nil", raw, err)
+		}
+	}
+}
+
+func TestDecodeAnyRejectsTrailingContent(t *testing.T) {
+	for _, raw := range []string{
+		`{"a":42}{"b":7}`,
+		`{"a":42} trailing`,
+		`[1,2] [3]`,
+		`42 43`,
+	} {
+		if _, err := decodeAny(raw); err == nil {
+			t.Fatalf("decodeAny(%q) accepted more than one JSON document", raw)
+		}
 	}
 }
 

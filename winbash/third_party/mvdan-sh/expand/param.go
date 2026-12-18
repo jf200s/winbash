@@ -150,6 +150,12 @@ func (cfg *Config) paramExp(pe *syntax.ParamExp) (string, error) {
 		n := len(elems)
 		switch nodeLit(index) {
 		case "@", "*":
+			// Associative arrays keep their values in vr.Map. varInd joins
+			// those values into one string, so elems would otherwise contain
+			// one element (or none) instead of the number of map entries.
+			if vr.Kind == Associative {
+				n = len(vr.Map)
+			}
 		default:
 			n = utf8.RuneCountInString(str)
 		}

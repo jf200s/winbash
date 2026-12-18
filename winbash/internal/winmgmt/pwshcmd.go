@@ -327,11 +327,12 @@ func tableOf(v any) (rows [][]string, header []string) {
 				keys[k] = true
 			}
 		}
-		header = sanitizeKeys(sortedKeys(keys))
+		rawHeader := sortedKeys(keys)
+		header = sanitizeKeys(rawHeader)
 		rows = make([][]string, 0, len(items))
 		for _, m := range items {
-			row := make([]string, 0, len(header))
-			for _, k := range header {
+			row := make([]string, 0, len(rawHeader))
+			for _, k := range rawHeader {
 				row = append(row, cellText(m[k]))
 			}
 			rows = append(rows, row)
@@ -343,9 +344,10 @@ func tableOf(v any) (rows [][]string, header []string) {
 		for k := range t {
 			keys[k] = true
 		}
-		header = sanitizeKeys(sortedKeys(keys))
-		row := make([]string, 0, len(header))
-		for _, k := range header {
+		rawHeader := sortedKeys(keys)
+		header = sanitizeKeys(rawHeader)
+		row := make([]string, 0, len(rawHeader))
+		for _, k := range rawHeader {
 			row = append(row, cellText(t[k]))
 		}
 		return [][]string{row}, header
@@ -373,15 +375,29 @@ func sortedKeys(set map[string]bool) []string {
 	return out
 }
 
-// sanitizeKeys 把列名也过一遍单元格清洗。
+// sanitizeKeys 把列名也过一遍单元格清洗,并给清洗后重名的列加确定性的 #N 后缀。
 //
 // 值侧一直走 cellText → sanitizeCell,表头侧用的却是 sortedKeys 的原始字符串 ——
 // 属性名里若带制表符或换行,列就会错位(值被清洗了、列名没有,一行里的分列数对不上)。
-// PowerShell 的属性名正常不会这样,但"正常不会"不是保证,而这里只多一次函数调用。
+// 清洗还可能把两个不同属性名撞成同一个显示名;按原始键排序后的次序,给后出现者追加
+// #2/#3…(若目标名已被占用则继续递增),这样 TSV 表头唯一且每次运行一致。取值始终
+// 按原始键查,不经清洗后的名字往返。
 func sanitizeKeys(keys []string) []string {
 	out := make([]string, len(keys))
+	used := make(map[string]bool, len(keys))
 	for i, k := range keys {
-		out[i] = sanitizeCell(k)
+		base := sanitizeCell(k)
+		name := base
+		if used[name] {
+			for n := 2; ; n++ {
+				name = fmt.Sprintf("%s#%d", base, n)
+				if !used[name] {
+					break
+				}
+			}
+		}
+		used[name] = true
+		out[i] = name
 	}
 	return out
 }
@@ -419,10 +435,8 @@ func decodeAny(raw string) (any, error) {
 	if s == "" {
 		return nil, nil
 	}
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
 	var v any
-	if err := dec.Decode(&v); err != nil {
+	if err := decodeRecordJSON(s, &v); err != nil {
 		return nil, fmt.Errorf("② 层的返回值不是合法 JSON: %w", err)
 	}
 	return v, nil
