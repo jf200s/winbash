@@ -523,6 +523,16 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 		return
 	}
 
+	if err := ipc.ValidateSessionName(req.Session); err != nil {
+		_ = writeResponse(conn, ipc.Response{
+			OK:     false,
+			Errors: []string{"daemon: " + err.Error()},
+			Exit:   2,
+		})
+		closeConnGracefully(conn)
+		return
+	}
+
 	// op 分派先做,而且**不经会话队列** —— 否则 --status/--stop 会被一条长命令
 	// 饿死(以前靠 client 侧 5s 上限扛着,并发后应该真的不排队)。
 	switch req.Op {
