@@ -11,7 +11,8 @@ import (
 // 和只在 Git Bash usr\bin 里的工具(`sed`)都会说"没有"。
 // 这一误判是**静默**的:`command -v ls >/dev/null && …` 会安静地不执行。
 //
-// 修法:CallHandler 把这种必然答错的调用改写成我们的 `which`(它认识四层)。
+// 修法:CallHandler 把 `command -v` 改写为内部路由 CommandVCmd,
+// 逐个操作数查函数、mvdan 内建、winbash 内建、② 层注册表与增强 PATH。
 func TestCommandVDiscoversWinbashBuiltinsAndGitBashTools(t *testing.T) {
 	cases := []struct{ script, want string }{
 		{`command -v ls`, "ls"},
@@ -47,8 +48,7 @@ func TestCommandVStaysNonZeroForMissingCommand(t *testing.T) {
 	}
 }
 
-// 与之相邻的用法不能被误伤:`command -v` 在**函数**上的原逻辑是对的(mvdan/sh 知道函数),
-// 而我们只在「①/② 层 or 只有我们找得到」时改写,所以函数这条路径不受影响。
+// 与之相邻的用法不能被误伤:`command -v` 仍能认出 shell 函数。
 func TestCommandVStillResolvesShellFunctions(t *testing.T) {
 	s := NewSession()
 	out, exit, errsOut := s.Run(context.Background(),
@@ -70,8 +70,8 @@ func TestCommandVStillResolvesShellFunctions(t *testing.T) {
 //
 // 三个方向都要钉:
 //  1. 全是我们的(内建/usr\bin 工具)→ 每个都答出来;
-//  2. 其中有一个不存在 → 非零(与 bash 的"只要有一个没找到就 exit 1"一致);
-//  3. 混有 mvdan 自己答得对的(如函数)→ 不误伤(那条路径仍是原逻辑)。
+//  2. 任一名字不存在 → 非零,且结果与参数顺序无关(明确采用「全部命中」策略);
+//  3. 混有函数/外部命令/内建 → 逐个解析,不误伤任何一层。
 func TestCommandVHandlesMultipleNames(t *testing.T) {
 	s := NewSession()
 	defer s.Close()
@@ -92,14 +92,21 @@ func TestCommandVHandlesMultipleNames(t *testing.T) {
 		}
 	}
 
-	// 2. 混一个不存在的:必须非零 —— 否则 `command -v a b && …` 会走错分支。
-	if out, _, _ := s.Run(context.Background(),
-		`command -v ls definitely-not-installed-xyz; echo "rc=$?"`, false); !strings.Contains(out, "rc=1") {
-		t.Errorf("有一个名字不存在时应当非零,got %q", out)
+	// 2. 混一个不存在的:必须非零,且不论它在哪个位置都仍然输出命中的名字 ——
+	//    否则 `command -v a b && …` 会走错分支,或让最后一个名字决定结果。
+	for _, script := range []string{
+		`command -v ls definitely-not-installed-xyz; echo "rc=$?"`,
+		`command -v definitely-not-installed-xyz ls; echo "rc=$?"`,
+	} {
+		out, _, errsOut := s.Run(context.Background(), script, false)
+		fields := strings.Fields(out)
+		if len(fields) == 0 || !strings.Contains(fields[0], "ls") || !strings.Contains(out, "rc=1") {
+			t.Errorf("%q: want ls output and rc=1, got %q errs=%v", script, out, errsOut)
+		}
 	}
 
-	// 3. 混一个函数:那条路径交给 mvdan/sh,不能因为"有一个要我们处理"就整体改写
-	//    而把函数答成"不存在"。这里断言函数仍被认出来(rc=0 且能调用)。
+	// 3. 混一个函数:不能因为"有一个要我们处理"就整体改写而把函数答成
+	//    "不存在"。这里断言函数仍被认出来且能调用。
 	out, exit, errsOut = s.Run(context.Background(),
 		`f() { echo fn-ok; }; command -v f; f`, false)
 	if exit != 0 {
@@ -107,6 +114,73 @@ func TestCommandVHandlesMultipleNames(t *testing.T) {
 	}
 	if !strings.Contains(out, "fn-ok") {
 		t.Errorf("函数没被认出来(或调用失败): %q", out)
+	}
+}
+
+func TestCommandVHandlesMixedBuiltinAndShellBuiltin(t *testing.T) {
+	s := NewSession()
+	defer s.Close()
+	out, exit, errsOut := s.Run(context.Background(), `command -v ls echo`, false)
+	if exit != 0 {
+		t.Fatalf("mixed command -v should succeed: exit=%d out=%q errs=%v", exit, out, errsOut)
+	}
+	lines := strings.Fields(out)
+	if len(lines) != 2 || lines[0] != "ls" || lines[1] != "echo" {
+		t.Fatalf("mixed query lost a result: %q", out)
+	}
+}
+
+func TestCommandVHandlesMixedFunctionAndWinbashBuiltin(t *testing.T) {
+	s := NewSession()
+	defer s.Close()
+	out, exit, errsOut := s.Run(context.Background(), `f() { echo fn-ok; }; command -v ls f; f`, false)
+	if exit != 0 {
+		t.Fatalf("mixed function query should succeed: exit=%d out=%q errs=%v", exit, out, errsOut)
+	}
+	if !strings.Contains(out, "ls\nf\nfn-ok") {
+		t.Fatalf("mixed query output=%q errs=%v", out, errsOut)
+	}
+}
+
+func TestCommandVHandlesMixedWinbashBuiltinAndExternal(t *testing.T) {
+	s := NewSession()
+	defer s.Close()
+	out, exit, errsOut := s.Run(context.Background(), `command -v ls git`, false)
+	if exit != 0 {
+		t.Fatalf("mixed builtin/external query should succeed: exit=%d out=%q errs=%v", exit, out, errsOut)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 || lines[0] != "ls" || !strings.Contains(strings.ToLower(lines[1]), "git") {
+		t.Fatalf("mixed builtin/external output=%q", out)
+	}
+}
+
+func TestCommandVOptionTerminatorAndStrictOptionPolicy(t *testing.T) {
+	s := NewSession()
+	defer s.Close()
+	out, exit, errsOut := s.Run(context.Background(), `command -v -- ls echo`, false)
+	if exit != 0 || strings.Join(strings.Fields(out), " ") != "ls echo" {
+		t.Fatalf("command -v -- ls echo: exit=%d out=%q errs=%v", exit, out, errsOut)
+	}
+	if _, exit, _ := s.Run(context.Background(), `command -v -q ls`, false); exit != 2 {
+		t.Fatalf("invalid command -v option exit=%d, want 2", exit)
+	}
+	if out, _, _ := s.Run(context.Background(), `command -v command-v`, false); strings.TrimSpace(out) == "command-v" {
+		t.Fatal("internal command-v dispatch leaked into command -v output")
+	}
+}
+
+func TestCommandVOrderDoesNotDecideExitAcrossAllLayers(t *testing.T) {
+	s := NewSession()
+	defer s.Close()
+	for _, script := range []string{
+		`f() { :; }; command -v f git definitely-not-installed-xyz; echo "rc=$?"`,
+		`f() { :; }; command -v definitely-not-installed-xyz git f; echo "rc=$?"`,
+	} {
+		out, _, errsOut := s.Run(context.Background(), script, false)
+		if !strings.Contains(out, "f\n") || !strings.Contains(strings.ToLower(out), "git") || !strings.Contains(out, "rc=1") {
+			t.Fatalf("%q: got %q errs=%v; want f, git path, rc=1", script, out, errsOut)
+		}
 	}
 }
 

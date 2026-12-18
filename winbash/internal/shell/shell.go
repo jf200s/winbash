@@ -36,6 +36,11 @@ func dirOf(ctx context.Context) string {
 	return interp.HandlerCtx(ctx).Dir
 }
 
+// internalCommandVCmd 是 callGuard 改写 `command -v` 时使用的内部名字。
+// 含 NUL 字节,正常脚本/外部命令不可能提供同名命令;execHandler 在 locate
+// 之前直接分派给 builtins.CommandVCmd。
+const internalCommandVCmd = "\x00winbash-command-v"
+
 // 三个 base handler 在包初始化时装一次 —— 它们是 mvdan/sh 的默认真实实现,
 // 上面那三个包装器只做路径改写,其余全部委派回去。
 var (
@@ -142,14 +147,16 @@ type pathSnapshot struct {
 //     PATH 没了不该把定位也弄瞎 —— 与其让 ③ 层全盲,不如沿用上一份路径。
 //   - `unset PATH`(环境里有继承值,mvdan 的 unset 删掉覆盖层后 Get 会落回
 //     继承值):表现为「回到会话初始的 PATH」,派生跟着回到初始 searchPath。
-func (s *Session) syncSearchPath(env expand.Environ) {
+func (s *Session) syncSearchPath(env expand.Environ) *pathSnapshot {
 	cur := s.path.Load()
 	v := env.Get("PATH")
 	if !v.IsSet() || v.String() == cur.source {
-		return
+		return cur
 	}
 	val := v.String()
-	s.path.Store(&pathSnapshot{source: val, search: BuildSearchPath(val), suspicious: firstSuspiciousPathEntry(val)})
+	next := &pathSnapshot{source: val, search: BuildSearchPath(val), suspicious: firstSuspiciousPathEntry(val)}
+	s.path.Store(next)
+	return next
 }
 
 // suspiciousPathEntry 判断一个 PATH 条目是不是疑似 MSYS/POSIX 写法。
@@ -358,19 +365,27 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 
 	// 先让搜索路径跟上会话里最新的 PATH 变量(细则见 syncSearchPath)。放在入口、
 	// 在下面所有读者之前:locate 判层、envList(③ 层子进程与 ② 层 pwsh 的 env)、
-	// which 的 WithSearchPath 吃的都是同一条 s.searchPath()。每条外部命令都过
-	// execHandler,所以同一条请求里 `export PATH="…;$PATH" && mytool` 立刻生效;
-	// ② 层命令(svc/reg/ps/sys)虽不查 PATH,但给 pwsh 的 env 出自 envList,也
-	// 由这一次调用一并覆盖 —— 不需要它们各自再过一遍。
-	s.syncSearchPath(hc.Env)
+	// which 的 WithSearchPath 都读这一份不可变快照。管道各段并发过 execHandler
+	// 时,后一段发布新 PATH 不能改变本段已观察到的搜索路径。
+	path := s.syncSearchPath(hc.Env)
+	searchPath := path.search
 
 	// 把会话的搜索路径交给 ① 层(目前只有 `which` 需要它)。
 	// 走 ctx 而不是改 Builtin 的形状 —— Registry 里只有一种形状是它的价值所在。
-	ctx = builtins.WithSearchPath(ctx, s.searchPath())
+	ctx = builtins.WithSearchPath(ctx, searchPath)
+
+	// callGuard 把 `command -v` 改写成这个内部命令名;在这里直接分派,不把
+	// 内部名字暴露进用户可见的 ① 层 Registry。
+	if args[0] == internalCommandVCmd {
+		if code := builtins.CommandVCmd(ctx, hc.Dir, args[1:], hc.Stdout, hc.Stderr); code != 0 {
+			return interp.ExitStatus(code)
+		}
+		return nil
+	}
 
 	// locate 一次判定 + (裸名字)定位,(层, 绝对路径)一起带走 —— 判层与下面的
 	// runExternal 共享同一次 PATH 扫描,不再各扫一遍(见 locate 顶上的注释)。
-	lay, abs := locate(args[0], s.searchPath())
+	lay, abs := locate(args[0], searchPath)
 	switch lay {
 	case layerBuiltin:
 		if code := builtins.Registry[args[0]](ctx, hc.Dir, args[1:], hc.Stdout, hc.Stderr); code != 0 {
@@ -398,7 +413,7 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 		// 分支后行为零变化。代价是 shell 包硬编码了 "pwsh" 这个名字:将来 ② 层若有
 		// 新命令要读 env/dir,必须同步这里(两条注释互指)。
 		if args[0] == "pwsh" {
-			ctx = winmgmt.WithEnv(ctx, envList(hc.Env, s.searchPath()))
+			ctx = winmgmt.WithEnv(ctx, envList(hc.Env, searchPath))
 			// 引擎常驻,所以 cwd 也必须每条同步(与 env 同一个理由):它的 cwd 是 daemon
 			// 启动时继承的那个,不会跟着会话的 `cd` 走。
 			ctx = winmgmt.WithDir(ctx, hc.Dir)
@@ -415,7 +430,7 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 	// 而 Global Constraints 不允许改环境变量。
 	// locate 的结果(绝对路径 / 是否命中)一起带下去,runExternal 对裸名字
 	// 直接采用,不再对同一个 searchPath 扫第二遍。
-	return s.runExternal(ctx, args, hc, abs, lay == layerPath)
+	return s.runExternal(ctx, args, hc, abs, lay == layerPath, searchPath)
 }
 
 // callGuard 是所有简单命令在执行前都会经过的一道窄门。
@@ -448,34 +463,20 @@ func (s *Session) callGuard(ctx context.Context, args []string) ([]string, error
 		return rew, nil
 	}
 
-	// `command -v X [X...]`:mvdan/sh 的原逻辑只查**进程 PATH** 与它自己的内建表 ——
-	// 于是对 winbash 自己的内建(`ls`)和只在 Git Bash usr\bin 里的工具(`sed`)都会说
-	// "没有"。AI 常写 `command -v X >/dev/null && …` 做存在性判断,这一误判是**静默**的。
-	//
-	// 判据必须覆盖**多名字**写法(`command -v a b`)。早先只写 `len(args)==3`,
-	// 于是多名字那条整条漏拦:实测 `command -v sed cat`(PATH 里没有 usr\bin 时)
-	// 无任何输出、exit 1,而 sed 与 cat 都跑得动 —— 调用方的 `&&` 会静默短路。
-	//
-	// 为什么是「全部都要我们插手才换」:CallHandler 只能返回**一条**命令的 argv,
-	// 没法把 `command -v a b` 拆成两条命令依次执行。所以只在这条命令**完全**用得上
-	// 我们的时候整体换成 `which a b`(它本来就吃多名字,输出形态也与 `command -v` 一致:
-	// ①/② 层报名字、③ 层报绝对路径)。
-	//
-	// 混合写法(既有内建又有 mvdan 自己答得对的,如 `command -v ls git`)只能**放行**
-	// —— 那样 ls 仍会被漏报。这是已知残余缺口,已记进 README:真要逐个判存在,
-	// 就分开写 `command -v ls && command -v git`。
+	// `command -v X [X...]`:逐个操作数解析函数、两套内建、② 层注册表与增强 PATH。
+	// 采用**全部命中**策略:全部都能解析才 exit 0,任一缺失即 exit 1,与名字顺序无关。
+	// 前导 `--` 作为选项终止符跳过;遇到其他以 - 开头的首参数时放行给 mvdan/sh,
+	// 保持它原本对非法选项 exit 2 的诊断。
 	if len(args) >= 3 && args[0] == "command" && args[1] == "-v" {
 		names := args[2:]
-		allOurs := true
-		for _, name := range names {
-			if !s.needsOurWhich(name) {
-				allOurs = false
-				break
+		if len(names) > 0 {
+			if names[0] == "--" {
+				names = names[1:]
+			} else if strings.HasPrefix(names[0], "-") {
+				return args, nil
 			}
 		}
-		if allOurs {
-			return append([]string{"which"}, names...), nil
-		}
+		return append([]string{internalCommandVCmd}, names...), nil
 	}
 
 	// `echo -en …`:mvdan/sh 的 echo 只认单个 -n/-e/-E,拿到组合会把整串当**文本**打印。
@@ -525,40 +526,6 @@ func normalizeCdInvocation(dir string, args []string) (fixed string, prefix []st
 		return "", nil, false
 	}
 	return fixed, prefix, true
-}
-
-// needsOurWhich 报告这个名字是不是「只有 winbash 认识」—— 即 mvdan/sh 的
-// `command -v` 必然答错的那几种。
-//
-// 三种:
-//  1. ① 层内建(`ls`/`cat`/`grep`/`which`):不在进程 PATH 里,mvdan/sh 会说"没有";
-//  2. ② 层内建(`svc`/`reg`/`ps`/`sys`/`pwsh`):同上;
-//  3. 只存在于 Git Bash `usr\bin` 里的工具(`sed`/`awk`/`find`…):宿主 PATH 不一定有它,
-//     而 winbash 的第 ③ 层能跑 —— 这也是「AI 写 `command -v sed && …` 却静默走 else」的根源。
-//
-// 其余一律返回 false,交给 mvdan/sh 自己答。这一条很关键:函数、别名、PATH 里的命令
-// 它答得对,我们把它们也换掉只会引入新语义(比如把函数名换成 which 就答"找不到")。
-func (s *Session) needsOurWhich(name string) bool {
-	if name == "" {
-		return false
-	}
-	if _, ok := builtins.Registry[name]; ok {
-		return true
-	}
-	if _, ok := winmgmt.Registry[name]; ok {
-		return true
-	}
-	// 进程 PATH 里有 → mvdan/sh 自己答得对,不插手。
-	if _, err := exec.LookPath(name); err == nil {
-		return false
-	}
-	// 进程 PATH 里没有,但我们的搜索路径(Git Bash 的 usr\bin + 真 PATH)里有。
-	// 走 locate 单入口,与判层/执行共享同一次扫描;对这里的判定
-	// 语义无影响 —— locate 调的就是同一个 Which,miss 也照样答"不归我们管"。
-	if lay, _ := locate(name, s.searchPath()); lay == layerPath {
-		return true
-	}
-	return false
 }
 
 // splitEchoFlags 把 `echo -en` 这类**组合开关**拆成 `-e -n`。
@@ -838,7 +805,7 @@ func (t *tailBuffer) String() string {
 // 直接采用,不再对同一个 searchPath 扫第二遍 —— 这是判层与执行共享同一次扫描的
 // 接缝。路径写法忽略这两个值:locate 那边的 stat 基准是**进程 cwd**,这里要按
 // 会话 cwd 重新解析后再定位(就是下面这段)。
-func (s *Session) runExternal(ctx context.Context, args []string, hc interp.HandlerContext, preAbs string, preOK bool) error {
+func (s *Session) runExternal(ctx context.Context, args []string, hc interp.HandlerContext, preAbs string, preOK bool, searchPath string) error {
 	// args[0] 有三种形态:裸名字(sed)、自带路径的相对写法(./t.sh)、自带路径的
 	// 绝对写法(/c/x/y.sh、C:\x\y.exe)。Which 对"自带路径"直接 os.Stat,而那个 stat
 	// 的基准是**进程** cwd(daemon 启动时那个目录),**不是**会话 cwd(hc.Dir ——
@@ -857,7 +824,7 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 		if !filepath.IsAbs(target) {
 			target = filepath.Join(hc.Dir, target)
 		}
-		abs, ok = builtins.Which(target, s.searchPath())
+		abs, ok = builtins.Which(target, searchPath)
 	} else {
 		// 裸名字:locate 那一次扫描的结果直接带走。
 		abs, ok = preAbs, preOK
@@ -896,7 +863,7 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 			// Node 生态挡在门外。所以先试**翻译**:认出「垫片在调哪个 node 脚本」
 			// 就直接 exec 那个脚本,使用者传来的参数一个字节都不经过 cmd。
 			// 认不出来才保持原来的拒绝(不猜)。
-			if call, ok := resolveNodeShim(abs, s.searchPath()); ok {
+			if call, ok := resolveNodeShim(abs, searchPath); ok {
 				argv0 = call.Prog
 				leading = call.Args
 			} else if cmdShellFallbackEnabled(os.Getenv) {
@@ -965,7 +932,7 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 	cmd.Stdin = hc.Stdin
 	cmd.Stdout = hc.Stdout
 	cmd.Stderr = tail
-	cmd.Env = envList(hc.Env, s.searchPath())
+	cmd.Env = envList(hc.Env, searchPath)
 
 	err, cleanupErr := procjob.Run(ctx, cmd)
 	if cleanupErr != nil {

@@ -296,14 +296,14 @@ EOF`},
 	{script: `printf -v out '%s-%s' a b; echo "$out"`,
 		known: "printf -v 不支持,我们报错并给出替代写法"},
 
-	// ③ 层的重名工具(Windows System32 里也有 find.exe),`command -v` 与 `type` 是
-	// mvdan/sh 的**内建**,它们按进程 PATH 回答,于是给 System32 那个。
-	// 我们没有改写这两个内建:改写 `type` 要连别名/关键字的语义一起动,不划算。
+	// ③ 层的重名工具(Windows System32 里也有 find.exe),`type` 仍是 mvdan/sh 的
+	// 内建,按进程 PATH 回答,于是给 System32 那个。`command -v` 已由内部路由按
+	// 增强 PATH 回答,但返回的是 Windows 路径形式,与真 bash 的 MSYS 形式不同。
 	// 准确答案由 ① 层的 `which` 提供 —— 它给的就是我们真正会执行的那个。
 	{script: `command -v find`,
-		known: "mvdan/sh 的内建按进程 PATH 回答;准确答案用 winbash 的 `which find`"},
+		known: "winbash 给增强 PATH 的 Windows 路径形式,真 bash 给 MSYS 形式;指同一个文件"},
 	{script: `type find`,
-		known: "同上"},
+		known: "type 仍是 mvdan/sh 内建,按进程 PATH 回答;准确答案用 winbash 的 `which find`"},
 	{script: `which find`,
 		known: "我们的 which 给 Windows 路径形式(C:\\Program Files\\Git\\usr\\bin\\find.exe),指同一个文件"},
 

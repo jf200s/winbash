@@ -2,7 +2,7 @@
 
 **来源**：`mvdan.cc/sh/v3 v3.14.1`（未经修改的上游源码，复制自 Go module cache）
 **为何进库**：`go.mod` 里有一条 `replace mvdan.cc/sh/v3 => ./third_party/mvdan-sh`。
-**补丁范围**：**八类改动** —— ① 两个内建选项（`interp/builtin.go`，外加 `interp/runner.go` 一处调用点，见 §1/§2）；② 一处错误分类修正（`interp/runner.go`，见 §3）；③ `cd` 与 `>&`/`<&` 的措辞对齐（`interp/builtin.go` + `interp/runner.go`，见 §4）；④ `>&-` 的写错误记账（`interp/runner.go` + `interp/builtin.go` + `interp/api.go`，见 §4 末）；⑤ fd 表（新增 `interp/fdtable.go` 整文件 + `interp/runner.go`/`interp/api.go`，见 §5）；⑥ 只读状态摘要（新增 `interp/runner_state.go`，见 §6）；⑦ 关联数组长度（`expand/param.go`，见 §7）；⑧ 内部目录同步 API（`interp/api.go`，见 §8）。正文按 §1–§8 **八节**归档（③④ 同在 §4，因为 `runner.go`/`fdtable.go` 里的注释都写「见 §4」）。**量级是数百行**，不是“约 85 行”—— 仅 `interp/fdtable.go` 一个文件就是数百行；这里刻意不写精确行数，免得又过时。
+**补丁范围**：**九类改动** —— ① 两个内建选项（`interp/builtin.go`，外加 `interp/runner.go` 一处调用点，见 §1/§2）；② 一处错误分类修正（`interp/runner.go`，见 §3）；③ `cd` 与 `>&`/`<&` 的措辞对齐（`interp/builtin.go` + `interp/runner.go`，见 §4）；④ `>&-` 的写错误记账（`interp/runner.go` + `interp/builtin.go` + `interp/api.go`，见 §4 末）；⑤ fd 表（新增 `interp/fdtable.go` 整文件 + `interp/runner.go`/`interp/api.go`，见 §5）；⑥ 只读状态摘要（新增 `interp/runner_state.go`，见 §6）；⑦ 关联数组长度（`expand/param.go`，见 §7）；⑧ 内部目录同步 API（`interp/api.go`，见 §8）；⑨ 只读函数查询（`interp/handler.go` 的 `HandlerContext.HasFunction`，见 §9）。正文按 §1–§9 **九节**归档（③④ 同在 §4，因为 `runner.go`/`fdtable.go` 里的注释都写「见 §4」）。**量级是数百行**，不是“约 85 行”—— 仅 `interp/fdtable.go` 一个文件就是数百行；这里刻意不写精确行数，免得又过时。
 
 ---
 
@@ -278,6 +278,11 @@ map，它必须变红）。上游测试同步改 **1 处**期望值：`interp/in
 `Session.ChangeDir` 而不是临时运行 `cd '<path>'`。回归见
 `internal/shell/changedir_test.go` 与 `internal/daemon/stdin_cwd_test.go`。
 
+### 9. 只读函数查询
+
+`interp/handler.go` 的 `HandlerContext.HasFunction(name)` 只读 `runner.Funcs`，供
+winbash 的内部 `command -v` 路由在解析混合操作数（函数/内部建/外部命令）时使用，
+不执行用户代码。回归见 `internal/shell/commandv_test.go`。
 
 ## 验证
 
@@ -313,7 +318,8 @@ fd 表修掉。§5 的 fd 表行为在 `internal/shell/fdtable_test.go` 里与�
    同时改用它实现 `shell.Session.OptionState`）、
    `grep -n 'len(vr.Map)' third_party/mvdan-sh/expand/param.go`（§7 的关联数组长度，
    若新版长度分支已经使用 `vr.Map` 则无需重打）、
-   `grep -n 'func (r \*Runner) ChangeDir' third_party/mvdan-sh/interp/api.go`（§8 的内部目录同步 API）；
+   `grep -n 'func (r \*Runner) ChangeDir' third_party/mvdan-sh/interp/api.go`（§8 的内部目录同步 API）、
+   `grep -n 'func (hc HandlerContext) HasFunction' third_party/mvdan-sh/interp/handler.go`（§9 的只读函数查询）；
 3. 如果上游已实现且行为一致，**删掉本补丁与 `replace` 行**，回到正常依赖；
 4. 跑 `go test ./... -count=1` 与 `smoke-gitbash.sh`，两者都必须绿。
 
