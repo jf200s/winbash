@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"winbash/internal/winpath"
 )
 
 // 这个文件解决一件事:Windows 上大量工具的入口是 `.cmd` 垫片(npm / npx / pnpm /
@@ -313,7 +315,7 @@ func pickScript(cands []string) (string, bool) {
 
 // whichOnPath 在给定搜索路径里找**具体的文件名**(带扩展名),不走 PATHEXT 猜。
 func whichOnPath(name, searchPath string) (string, bool) {
-	for _, d := range filepath.SplitList(searchPath) {
+	for _, d := range winpath.Split(searchPath) {
 		if d == "" {
 			continue
 		}

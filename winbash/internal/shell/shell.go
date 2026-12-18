@@ -28,6 +28,7 @@ import (
 	"winbash/internal/procjob"
 	"winbash/internal/pwsh"
 	"winbash/internal/winmgmt"
+	"winbash/internal/winpath"
 )
 
 // dirOf 从 interp 的 handler context 里取当前目录(mvdan/sh 自己也是这么做的)。
@@ -184,7 +185,7 @@ func suspiciousPathEntry(e string) bool {
 // firstSuspiciousPathEntry 返回 PATH 值里首个疑似 MSYS 写法的条目,没有则空串。
 // 按源串里原样返回,警告里点名给使用者看。
 func firstSuspiciousPathEntry(p string) string {
-	for _, e := range strings.Split(p, ";") {
+	for _, e := range winpath.Split(p) {
 		if suspiciousPathEntry(e) {
 			return e
 		}
