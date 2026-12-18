@@ -1,0 +1,109 @@
+package shell
+
+import (
+	"bytes"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func syntheticPE(dll string, tail int) []byte {
+	const (
+		peOff     = 0x40
+		optSize   = 0xe0
+		rawPtr    = 0x200
+		sectionVA = 0x1000
+		rawSize   = 0x200
+	)
+	buf := make([]byte, rawPtr+rawSize+tail)
+	copy(buf, "MZ")
+	binary.LittleEndian.PutUint32(buf[0x3c:], peOff)
+	copy(buf[peOff:], "PE\x00\x00")
+	coff := peOff + 4
+	binary.LittleEndian.PutUint16(buf[coff+2:], 1)        // NumberOfSections
+	binary.LittleEndian.PutUint16(buf[coff+16:], optSize) // SizeOfOptionalHeader
+	opt := coff + 20
+	binary.LittleEndian.PutUint16(buf[opt:], 0x10b) // PE32
+	dd := opt + 96
+	binary.LittleEndian.PutUint32(buf[dd+8:], sectionVA)
+	binary.LittleEndian.PutUint32(buf[dd+12:], 40)
+	sec := opt + optSize
+	binary.LittleEndian.PutUint32(buf[sec+12:], sectionVA)
+	binary.LittleEndian.PutUint32(buf[sec+16:], rawSize)
+	binary.LittleEndian.PutUint32(buf[sec+20:], rawPtr)
+	binary.LittleEndian.PutUint32(buf[rawPtr+12:], sectionVA+0x28)
+	copy(buf[rawPtr+0x28:], dll)
+	return buf
+}
+
+type countingReaderAt struct {
+	r    *bytes.Reader
+	read int
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(p, off)
+	c.read += n
+	return n, err
+}
+
+func TestImportedDLLsBoundedReadIndependentOfFileSize(t *testing.T) {
+	for _, tail := range []int{0, 4 << 20} {
+		data := syntheticPE("msys-2.0.dll", tail)
+		r := &countingReaderAt{r: bytes.NewReader(data)}
+		got := importedDLLsFrom(r, int64(len(data)))
+		if len(got) != 1 || got[0] != "msys-2.0.dll" {
+			t.Fatalf("tail=%d imports=%q", tail, got)
+		}
+		if r.read > 2048 {
+			t.Fatalf("tail=%d read %d bytes, want bounded PE metadata reads", tail, r.read)
+		}
+	}
+}
+
+func TestMSYSBinaryCacheInvalidatesOnFileChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "probe.exe")
+	write := func(data []byte, mod time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := time.Now().Add(-time.Hour)
+	write(syntheticPE("msys-2.0.dll", 0), base)
+	if !isMSYSBinary(path) {
+		t.Fatal("synthetic MSYS PE was not detected")
+	}
+	write(syntheticPE("kernel32.dll", 32), base.Add(time.Second))
+	if isMSYSBinary(path) {
+		t.Fatal("cache did not invalidate after size/content change")
+	}
+	write(syntheticPE("cygwin1.dll", 0), base.Add(2*time.Second))
+	if !isMSYSBinary(path) {
+		t.Fatal("cache did not detect new MSYS import")
+	}
+	// Same size, different mtime/content: must also invalidate.
+	write(syntheticPE("kernel32.dll", 0), base.Add(3*time.Second))
+	if isMSYSBinary(path) {
+		t.Fatal("cache did not invalidate after same-size content/mtime change")
+	}
+}
+
+func TestSyntheticPENonPEFallback(t *testing.T) {
+	if got := importedDLLs([]byte("not a pe")); got != nil {
+		t.Fatalf("non-PE imports = %q", got)
+	}
+	truncated := syntheticPE("msys-2.0.dll", 0)[:0x150]
+	if got := importedDLLs(truncated); got != nil {
+		t.Fatalf("truncated PE imports = %q", got)
+	}
+	if !strings.Contains(string(syntheticPE("msys-2.0.dll", 0)), "msys-2.0.dll") {
+		t.Fatal("fixture lost DLL name")
+	}
+}
