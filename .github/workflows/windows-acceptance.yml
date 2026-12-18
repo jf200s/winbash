@@ -1,0 +1,218 @@
+# Windows 验收分层矩阵：仅手动/每周定时运行，不替换 push/PR 的 ci.yml 门禁。
+#
+# 每项都把结果写成明确标签：RAN / COMPILE_ONLY / NOT_APPLICABLE / SKIP / UNVERIFIED，
+# 并上传原始日志；普通 CI 绿灯不冒充原生 ARM64、CP936 或 MSI/MSIX 实测。
+name: Windows acceptance matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "shuffle/repeat test seed"
+        required: false
+        default: "20261219"
+  schedule:
+    - cron: "30 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  x64-race-shuffle-repeat:
+    name: x64 native race + shuffle/repeat (seed)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: winbash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: winbash/go.mod
+          cache-dependency-path: winbash/go.sum
+      - name: Record environment and matrix labels
+        run: |
+          mkdir -p acceptance
+          seed="${{ github.event.inputs.seed || '20261219' }}"
+          {
+            echo "windows-x64-native: RAN (runner: windows-latest)"
+            echo "seed: $seed"
+            echo "GOOS/GOARCH: $(go env GOOS)/$(go env GOARCH)"
+            echo "windows-arm64-build: COMPILE_ONLY (ordinary ci.yml cross-build; native job runs separately)"
+            echo "windows-arm64-native: see native-arm64 job (RAN or SKIP/UNVERIFIED)"
+            echo "oem-cp936: see cp936-oem job (RAN or SKIP/UNVERIFIED on non-936 runner)"
+            echo "powershell-msi/msix: see powershell-channel jobs (RAN or SKIP/UNVERIFIED)"
+            echo "linux/macos: NOT_APPLICABLE (project depends on Windows APIs/services)"
+          } | tee acceptance/matrix-x64.txt
+      - name: Targeted race tests
+        run: |
+          if command -v gcc >/dev/null 2>&1 || [ -x /c/msys64/ucrt64/bin/gcc.exe ] || [ -x /c/mingw64/bin/gcc.exe ]; then
+            go test -race ./internal/ipc ./internal/client ./internal/shell -count=1 -v 2>&1 | tee acceptance/race.txt
+            echo "windows-x64-race: RAN PASS" | tee -a acceptance/matrix-x64.txt
+          else
+            echo "windows-x64-race: UNVERIFIED (-race 需要 C 编译器, 当前 runner 未找到 gcc)" | tee -a acceptance/matrix-x64.txt
+            echo "-race unavailable in this runner" > acceptance/race.txt
+          fi
+      - name: Shuffled and repeated tests with recorded seed
+        env:
+          SEED: ${{ github.event.inputs.seed || '20261219' }}
+        run: |
+          go test ./internal/ipc ./internal/client ./internal/output ./internal/scriptbatch \
+            -shuffle="$SEED" -count=5 -v 2>&1 | tee acceptance/shuffle-repeat.txt
+          go test ./internal/procjob -shuffle="$SEED" -count=20 2>&1 | tee -a acceptance/shuffle-repeat.txt
+          echo "windows-x64-shuffle-repeat: RAN PASS (seed=$SEED, count=5/20)" | tee -a acceptance/matrix-x64.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: winbash-acceptance-x64-${{ github.sha }}
+          path: winbash/acceptance/
+          if-no-files-found: error
+          retention-days: 14
+
+  native-arm64:
+    name: Native Windows ARM64 small suite
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+        working-directory: winbash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: winbash/go.mod
+          cache-dependency-path: winbash/go.sum
+      - name: Verify native ARM64 and run small suite
+        run: |
+          mkdir -p acceptance
+          arch="$(go env GOARCH)"
+          echo "GOOS/GOARCH: $(go env GOOS)/$arch" | tee acceptance/matrix-arm64.txt
+          if [ "$arch" != "arm64" ]; then
+            echo "windows-arm64-native: SKIP/UNVERIFIED (runner GOARCH=$arch, 不是原生 arm64)" | tee -a acceptance/matrix-arm64.txt
+            exit 1
+          fi
+          go test ./internal/ipc ./internal/winpath ./internal/output ./internal/scriptbatch ./internal/procjob -count=1 -v
+          go build -o winbash.exe ./cmd/winbash
+          ./winbash.exe --version
+          echo "windows-arm64-native: RAN PASS (GOARCH=$arch)" | tee -a acceptance/matrix-arm64.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: winbash-acceptance-arm64-${{ github.sha }}
+          path: winbash/acceptance/
+          if-no-files-found: error
+          retention-days: 14
+
+  cp936-oem:
+    name: OEM CP936 + real where.exe acceptance
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: winbash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: winbash/go.mod
+          cache-dependency-path: winbash/go.sum
+      - name: Run CP936 smoke with explicit SKIP/UNVERIFIED report
+        run: |
+          mkdir -p acceptance
+          set +e
+          bash ./smoke-cp936.sh > acceptance/smoke-cp936.txt 2>&1
+          rc=$?
+          set -e
+          cat acceptance/smoke-cp936.txt
+          if [ "$rc" -eq 0 ]; then
+            echo "oem-cp936: RAN PASS (real where.exe + CP936 fixtures)" | tee acceptance/matrix-cp936.txt
+          elif grep -q "需要 OEM CP936" acceptance/smoke-cp936.txt; then
+            echo "oem-cp936: SKIP/UNVERIFIED (runner OEM CP 不是 936；需在原生 CP936 Windows 上运行 smoke-cp936.sh)" | tee acceptance/matrix-cp936.txt
+          else
+            echo "oem-cp936: RAN FAIL" | tee acceptance/matrix-cp936.txt
+            exit "$rc"
+          fi
+          go test ./internal/winprobe -run '^TestDecodeProbeOutput$' -count=1 -v 2>&1 | tee acceptance/winprobe-decode.txt
+          echo "winprobe-cp936-decode: RAN PASS (固定代码页字节样本)" | tee -a acceptance/matrix-cp936.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: winbash-acceptance-cp936-${{ github.sha }}
+          path: winbash/acceptance/
+          if-no-files-found: error
+          retention-days: 14
+
+  powershell-channel:
+    name: PowerShell channel acceptance (${{ matrix.channel }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [msi, msix]
+    defaults:
+      run:
+        shell: bash
+        working-directory: winbash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: winbash/go.mod
+          cache-dependency-path: winbash/go.sum
+      - name: Run PowerShell tests for requested channel
+        env:
+          CHANNEL: ${{ matrix.channel }}
+        run: |
+          mkdir -p acceptance
+          report="acceptance/matrix-pwsh-${CHANNEL}.txt"
+          pwsh_exe=""
+          if [ "$CHANNEL" = "msi" ]; then
+            for p in "/c/Program Files/PowerShell/7/pwsh.exe" "/c/Program Files/PowerShell/7-preview/pwsh.exe"; do
+              if [ -f "$p" ]; then pwsh_exe="$p"; break; fi
+            done
+            if [ -z "$pwsh_exe" ] && command -v pwsh.exe >/dev/null 2>&1; then
+              cand="$(command -v pwsh.exe)"
+              case "$cand" in
+                *WindowsApps*) ;;
+                *) pwsh_exe="$cand" ;;
+              esac
+            fi
+          else
+            if [ -n "${LOCALAPPDATA:-}" ]; then
+              la_posix="$(cygpath -u "$LOCALAPPDATA" 2>/dev/null || true)"
+              if [ -n "$la_posix" ] && [ -f "$la_posix/Microsoft/WindowsApps/pwsh.exe" ]; then
+                pwsh_exe="$la_posix/Microsoft/WindowsApps/pwsh.exe"
+              fi
+            fi
+          fi
+          if [ -z "$pwsh_exe" ]; then
+            echo "powershell-$CHANNEL: SKIP/UNVERIFIED (runner 未安装 $CHANNEL 渠道 pwsh; 不把其他渠道结果冒充本渠道)" | tee "$report"
+            exit 0
+          fi
+          echo "powershell-$CHANNEL: RAN ($pwsh_exe)" | tee "$report"
+          PATH="$(cygpath -u "$(dirname "$pwsh_exe")"):$PATH" go test ./internal/pwsh ./internal/winmgmt -count=1 -v 2>&1 | tee "acceptance/pwsh-${CHANNEL}.txt"
+          echo "powershell-$CHANNEL: RAN PASS" | tee -a "$report"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: winbash-acceptance-pwsh-${{ matrix.channel }}-${{ github.sha }}
+          path: winbash/acceptance/
+          if-no-files-found: error
+          retention-days: 14
