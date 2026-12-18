@@ -53,6 +53,9 @@ go build -o winbash.exe ./cmd/winbash
 
 | 参数 | 说明 |
 |---|---|
+| `--version` | 打印 `winbash version=<版本> protocol=<协议版本>` 并退出 0。纯本地信息命令，不连接/启动 daemon、不执行用户命令、不泄露 token，也不能与其他参数或位置参数同用 |
+| `--help` / `-h` | 在 stdout 打印简短用法并退出 0（本地操作，不启动 daemon）；完整说明见本文件 |
+| `--capabilities` | 打印本地能力清单：版本、协议版本、平台、稳定排序的 `features` 与 `output_modes`。配 `--json`（或 `-j`）输出 schema=1 的 JSON 对象；纯本地、无副作用，只允许搭配 `--json`，不能与管理动作、脚本或其他参数同用 |
 | `--batch` | 从 stdin 读 UTF-8 JSON 脚本数组；一批只用一个 CLI 进程、一次请求，按输入顺序返回结果数组。见「批量脚本」 |
 | `-c` / `--script` | 要执行的脚本(也可以直接写位置参数:`winbash ls -l`)。**-c 后面的位置参数**按真 bash 语义绑成 $0/$1…(`winbash -c 'echo $0 $1' foo bar` 输出 `foo bar`,与 `bash -c` 及脚本文件路径的绑法一致;修之前它们被静默扔掉)。参数按参数传,引号与空格原样保留。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,不会顺带执行脚本 |
 | `--json` / `-j` | 输出类型化 JSON 数组。与 `--detach` 同用时,父进程 stdout 改为单个状态对象(`pid` / `log` / `wait`,等待时另带 `exit`),子进程的实际输出仍进日志。**是整次调用的开关,写在 `-c` 之前**。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,`--status` 的输出也不是 JSON |
@@ -69,6 +72,36 @@ go build -o winbash.exe ./cmd/winbash
 | `--wait` | 与 `--detach` 同用:父进程**等**脱离的子进程跑完,并把子进程的**真实退出码**原样带出去(脚本 `exit 7` → 父进程 7;语法错 → 与直接跑同码)。`Wait()` 返回非 `ExitError` 的失败、或 `ExitCode()` 给出非正值时给确定的非零码 `1`,绝不退化成 0。**必须与 `--detach` 同用**(`exit 2` + 三行式指路),重复给也 `exit 2`。不转发给子进程 |
 | `--forget-session <名>` | 只销毁指定的空闲具名会话，不会拉起 daemon；只能搭配 `--endpoint`。详见下方「会话级状态与当前限制」 |
 | bash 的启动选项 | `-noprofile` / `--norc` / `--noediting` / `--posix` / `-l` / `-i` **接受但无作用**。把 winbash 设成默认 shell 后,宿主/工具链会按 bash 的约定拼命令行(实测 `winbash.exe -noprofile -c …`),不接受它们就等于**一条命令都跑不了**。它们要求的都是"别做额外的事"(不读 profile/rc、无行编辑),而 winbash 本来就不读 profile、没有交互 REPL,所以行为上已经满足 —— 不存在被忽略的副作用。要求**额外行为**的选项(如 `-s` 从 stdin 读脚本)不在名单里,照旧按未知 flag 报错 `2` |
+
+### 本地发现接口（无副作用）
+
+AI 或脚本需要探测本机 winbash 时，优先用这三个纯本地命令，而不是先执行一条命令或读取端口文件：
+
+```powershell
+.\winbash.exe --version                 # winbash version=devel protocol=6
+.\winbash.exe --help                    # 简短用法，stdout，exit 0
+.\winbash.exe --capabilities            # 行式 key=value
+.\winbash.exe --capabilities --json     # 单个 JSON 对象，schema=1
+```
+
+`--capabilities --json` 输出结构（稳定键顺序）：
+
+```json
+{
+  "schema": 1,
+  "program": "winbash",
+  "version": "devel",
+  "protocol": 6,
+  "platform": "windows/amd64",
+  "features": ["args", "batch", "capabilities", "..."],
+  "output_modes": ["batch", "json", "json-batch", "text"]
+}
+```
+
+- 这些命令不启动或连接 daemon、不创建/读取端点文件、不执行用户命令；输出不含 daemon token。
+- `feature` 与 `output_modes` 列表去重并字典序稳定排序；新能力只增列，不删除或改名既有条目。
+- `protocol` 是 client/daemon 共用的 `ipc.ProtoVersion`；新旧 daemon 混用时的拒绝规则见「升级与协议版本」。发现接口本身不探测正在运行的 daemon。
+- 发布构建可在构建时用 `-ldflags "-X main.Version=<版本>"` 写入 `version`；未注入时为模块版本或 `devel`。
 
 ### 后台任务:`cmd &` 与 `--detach`
 

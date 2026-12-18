@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"winbash/internal/daemon"
+	"winbash/internal/ipc"
 	"winbash/internal/shell"
 )
 
@@ -135,6 +136,102 @@ func TestUnknownFlagIsAUsageError(t *testing.T) {
 	}
 	if errOut == "" {
 		t.Fatal("该有 stderr 输出")
+	}
+}
+
+func TestDiscoveryCommandsLocalStableAndSideEffectFree(t *testing.T) {
+	// 缺 Git / PowerShell、中文工作目录下都应成功，且不启动 daemon 或创建端点文件。
+	t.Setenv("PATH", "")
+	chdir := filepath.Join(t.TempDir(), "中文 目录")
+	if err := os.MkdirAll(chdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(chdir)
+
+	runTwice := func(args ...string) (string, string) {
+		t.Helper()
+		code, out, errOut := runCLI(t, args...)
+		if code != 0 || errOut != "" {
+			t.Fatalf("%v: exit=%d out=%q stderr=%q", args, code, out, errOut)
+		}
+		code2, out2, errOut2 := runCLI(t, args...)
+		if code2 != 0 || errOut2 != "" || out2 != out {
+			t.Fatalf("%v 第二次输出不稳定: exit=%d out=%q/%q stderr=%q", args, code2, out, out2, errOut2)
+		}
+		if strings.Contains(strings.ToLower(out), "token") {
+			t.Fatalf("%v 输出不应包含 token 字样: %q", args, out)
+		}
+		return out, errOut
+	}
+
+	versionOut, _ := runTwice("--version")
+	if !strings.HasPrefix(versionOut, "winbash version=") ||
+		!strings.Contains(versionOut, fmt.Sprintf("protocol=%d", ipc.ProtoVersion)) {
+		t.Fatalf("--version 输出不稳定格式: %q", versionOut)
+	}
+
+	helpOut, _ := runTwice("--help")
+	if !strings.Contains(helpOut, "用法:") || !strings.Contains(helpOut, "--capabilities") ||
+		!strings.Contains(helpOut, "--version") || len(helpOut) > 3000 {
+		t.Fatalf("--help 应为简短可用帮助: %q", helpOut)
+	}
+	if code, out, errOut := runCLI(t, "-h"); code != 0 || out != helpOut || errOut != "" {
+		t.Fatalf("-h 应与 --help 一致: exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+
+	capText, _ := runTwice("--capabilities")
+	for _, want := range []string{
+		fmt.Sprintf("protocol=%d\n", ipc.ProtoVersion),
+		"output_modes=batch,json,json-batch,text\n",
+		"features=args,batch,capabilities,detach,endpoint,forget-session,fresh,help,idle,json,json-batch,prewarm-pwsh,script,session,strict-cwd,timeout,version,wait\n",
+	} {
+		if !strings.Contains(capText, want) {
+			t.Fatalf("--capabilities 文本缺少 %q:\n%s", want, capText)
+		}
+	}
+
+	capJSON, _ := runTwice("--capabilities", "--json")
+	var report struct {
+		Schema      int      `json:"schema"`
+		Program     string   `json:"program"`
+		Version     string   `json:"version"`
+		Protocol    int      `json:"protocol"`
+		Platform    string   `json:"platform"`
+		Features    []string `json:"features"`
+		OutputModes []string `json:"output_modes"`
+	}
+	if err := json.Unmarshal([]byte(capJSON), &report); err != nil {
+		t.Fatalf("--capabilities --json 不是合法 JSON: %v\n%s", err, capJSON)
+	}
+	if report.Schema != capabilitiesSchema || report.Program != "winbash" ||
+		report.Version == "" || report.Protocol != ipc.ProtoVersion ||
+		!strings.Contains(report.Platform, "/") {
+		t.Fatalf("能力清单字段异常: %+v", report)
+	}
+	for _, list := range [][]string{report.Features, report.OutputModes} {
+		if len(list) == 0 {
+			t.Fatal("能力清单列表不能为空")
+		}
+		for i := 1; i < len(list); i++ {
+			if list[i-1] >= list[i] {
+				t.Fatalf("能力清单未稳定排序/去重: %v", list)
+			}
+		}
+	}
+}
+
+func TestDiscoveryCommandsRejectExtraArguments(t *testing.T) {
+	for _, args := range [][]string{
+		{"--version", "-c", "echo hi"},
+		{"--version", "extra"},
+		{"--capabilities", "--status"},
+		{"--capabilities", "--endpoint", tmpEndpoint(t)},
+		{"--capabilities", "extra"},
+	} {
+		code, out, errOut := runCLI(t, args...)
+		if code != 2 || out != "" || errOut == "" {
+			t.Errorf("%v: exit=%d out=%q stderr=%q, want exit=2 且仅 stderr", args, code, out, errOut)
+		}
 	}
 }
 

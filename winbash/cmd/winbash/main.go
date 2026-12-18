@@ -76,23 +76,26 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 // go test(除非 go build -cover + GOCOVERDIR 那一整套),收益不抵复杂度。它只剩一行。
 func run(args []string, stdout, stderr io.Writer) int {
 	var (
-		script    string
-		jsonOut   bool
-		serve     bool
-		stop      bool
-		status    bool
-		fresh     bool
-		detach    bool
-		strictCwd bool
-		wait      waitFlag
-		session   string
-		endpoint  string
-		idle      time.Duration
-		timeout   time.Duration
+		script       string
+		jsonOut      bool
+		serve        bool
+		stop         bool
+		status       bool
+		fresh        bool
+		detach       bool
+		strictCwd    bool
+		version      bool
+		capabilities bool
+		wait         waitFlag
+		session      string
+		endpoint     string
+		idle         time.Duration
+		timeout      time.Duration
 	)
 
 	fs := flag.NewFlagSet("winbash", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	var forget string
 	fs.Func("forget-session", "释放一个空闲具名会话及其全部状态(不影响其他会话)", func(name string) error {
 		if name == "" || forget != "" {
@@ -101,6 +104,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		forget = name
 		return nil
 	})
+	fs.BoolVar(&version, "version", false, "打印版本并退出(本地操作,不连接 daemon)")
+	fs.BoolVar(&capabilities, "capabilities", false, "打印版本化能力清单并退出(本地操作,不连接 daemon);可配 --json")
 	batch := fs.Bool("batch", false, "从 stdin 读取 UTF-8 JSON 脚本数组，一次请求按顺序执行并返回结果数组")
 	fs.StringVar(&script, "c", "", "要执行的脚本")
 	fs.StringVar(&script, "script", "", "要执行的脚本(同 -c)")
@@ -144,7 +149,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if err := fs.Parse(args); err != nil {
-		// 不认识的 flag 一律非零退出(项目底线)。用法已经由 FlagSet 打到 stderr。
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, shortHelpText)
+			return 0
+		}
+		// 不认识的 flag 一律非零退出(项目底线)。
+		fmt.Fprintln(stderr, "winbash: 输入 `winbash --help` 查看简短用法")
 		return 2
 	}
 
@@ -158,6 +168,34 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// 所以互斥校验的判据必须是「用户显式给了」,不是「值非空」。
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+
+	// 本地发现命令必须严格独立:不碰端点、不连 daemon、不执行脚本。
+	if version {
+		if len(explicit) != 1 || fs.NArg() != 0 {
+			fmt.Fprintln(stderr, "winbash: --version 是独立的本地信息命令,不能与其他参数或位置参数同用")
+			return 2
+		}
+		fmt.Fprintf(stdout, "winbash version=%s protocol=%d\n", programVersion(), ipc.ProtoVersion)
+		return 0
+	}
+	if capabilities {
+		allowed := map[string]bool{"capabilities": true, "json": true, "j": true}
+		for name := range explicit {
+			if !allowed[name] {
+				fmt.Fprintf(stderr, "winbash: --capabilities 只读取本地信息,不能与 --%s 同用\n", name)
+				return 2
+			}
+		}
+		if fs.NArg() != 0 {
+			fmt.Fprintln(stderr, "winbash: --capabilities 不接受位置参数")
+			return 2
+		}
+		if err := writeCapabilities(stdout, jsonOut); err != nil {
+			fmt.Fprintln(stderr, "winbash: 输出能力清单失败:", err)
+			return 1
+		}
+		return 0
+	}
 
 	// 销毁状态必须是独立的显式动作;绝不把环境变量中的会话名当作目标。
 	if forget != "" {
