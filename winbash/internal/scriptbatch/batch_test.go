@@ -23,6 +23,32 @@ func TestParseEnvelope(t *testing.T) {
 	}
 }
 
+func TestParseRejectsIsolatedSurrogates(t *testing.T) {
+	for _, raw := range []string{
+		`["\uD800"]`,
+		`["\uDC00"]`,
+		`["\uD800x"]`,
+		`["\uD83D\u0041"]`,
+		`["\uD83D\uD800"]`,
+		`["echo ok","\uD800"]`,
+	} {
+		if got, err := Parse(raw); err == nil || got != nil {
+			t.Errorf("accepted isolated surrogate in %s: got=%q err=%v", raw, got, err)
+		}
+	}
+	for _, tc := range []struct{ raw, want string }{
+		{`["\uD83D\uDE00"]`, "😀"},
+		{`["\uD800\uDC00"]`, "\U00010000"},
+		{`["literal \uFFFD 和 😀"]`, "literal \uFFFD 和 😀"},
+		{`["\\uD800"]`, `\uD800`},
+	} {
+		got, err := Parse(tc.raw)
+		if err != nil || len(got) != 1 || got[0] != tc.want {
+			t.Errorf("Parse(%s) = %q, %v; want [%q]", tc.raw, got, err, tc.want)
+		}
+	}
+}
+
 func TestOrderedResults(t *testing.T) {
 	names := []string{"one", "two", "three"}
 	n := 0

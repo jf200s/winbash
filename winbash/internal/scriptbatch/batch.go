@@ -23,7 +23,11 @@ func Parse(raw string) ([]string, error) {
 	if len(raw) > MaxInput || !utf8.ValidString(raw) {
 		return nil, fmt.Errorf("--batch: 需要不超过 1 MiB 的 UTF-8 输入")
 	}
-	dec := json.NewDecoder(strings.NewReader(strings.TrimPrefix(raw, "\uFEFF")))
+	raw = strings.TrimPrefix(raw, "\uFEFF")
+	if err := rejectIsolatedSurrogates(raw); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('[') {
 		return nil, fmt.Errorf("--batch: 需要非空 JSON 字符串数组")
@@ -46,6 +50,72 @@ func Parse(raw string) ([]string, error) {
 		return nil, fmt.Errorf("--batch: 数组后还有多余内容")
 	}
 	return scripts, nil
+}
+
+func rejectIsolatedSurrogates(raw string) error {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '"':
+			inString = !inString
+		case '\\':
+			if !inString {
+				continue
+			}
+			if i+1 >= len(raw) {
+				return nil
+			}
+			if raw[i+1] != 'u' {
+				i++
+				continue
+			}
+			if i+6 > len(raw) {
+				return nil
+			}
+			v, ok := parseHex4(raw[i+2 : i+6])
+			if !ok {
+				return nil
+			}
+			i += 5
+			switch {
+			case v >= 0xD800 && v <= 0xDBFF:
+				if i+7 > len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+					return fmt.Errorf("--batch: 字符串含孤立的 UTF-16 高代理项转义 \\u%04X", v)
+				}
+				lo, ok := parseHex4(raw[i+3 : i+7])
+				if !ok || lo < 0xDC00 || lo > 0xDFFF {
+					return fmt.Errorf("--batch: 字符串含孤立的 UTF-16 高代理项转义 \\u%04X", v)
+				}
+				i += 6
+			case v >= 0xDC00 && v <= 0xDFFF:
+				return fmt.Errorf("--batch: 字符串含孤立的 UTF-16 低代理项转义 \\u%04X", v)
+			}
+		}
+	}
+	return nil
+}
+
+func parseHex4(s string) (uint16, bool) {
+	if len(s) != 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		var d byte
+		switch {
+		case c >= '0' && c <= '9':
+			d = c - '0'
+		case c >= 'a' && c <= 'f':
+			d = c - 'a' + 10
+		case c >= 'A' && c <= 'F':
+			d = c - 'A' + 10
+		default:
+			return 0, false
+		}
+		v = v<<4 | uint16(d)
+	}
+	return v, true
 }
 
 type result struct {
