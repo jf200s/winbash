@@ -176,6 +176,9 @@ func ServeWithOptions(endpoint string, idleTimeout, readTimeout time.Duration, o
 	if readTimeout <= 0 {
 		readTimeout = DefaultReadTimeout
 	}
+	if err := checkEndpointPath(endpoint); err != nil {
+		return fmt.Errorf("daemon: 端口文件 %s: %w", endpoint, err)
+	}
 	// 手动 --serve 与自动拉起共用启动锁。锁从检查旧端点覆盖到发布完成，
 	// 不覆盖 Accept 循环；返回错误时也要放锁。
 	unlock, err := client.LockForServe(endpoint)
@@ -199,24 +202,24 @@ func ServeWithOptions(endpoint string, idleTimeout, readTimeout time.Duration, o
 	// 端口文件两行:地址 + token。写在一起是因为它们必须同时生效 ——
 	// 只发一个地址,就是修之前那个「任意本机进程都能借 daemon 身份执行命令」的洞。
 	//
-	// 顺序必须是「先建空文件 → 收紧 ACL → 再写地址与 token」:
-	// os.WriteFile 的 0o600 在 Windows 上不起作用,若先写内容再收紧,磁盘上会存在
-	// 一个「token 已写、ACL 仍带沙箱组 (M)」的窗口,同机低权限进程能读到 token。
-	// 中间的空文件对 client 无害 —— readEndpoint 对空文件直接报错,不会误信。
+	// 创建/收紧/写入全程持有同一个句柄（endpointFile）:
+	//   - CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT) + GetFileInformationByHandle
+	//     拒绝 reparse point（符号链接/junction）与目录，不再跟随它们；
+	//   - 共享模式只有 FILE_SHARE_READ（不含 WRITE/DELETE）: 收紧 ACL、Ready、
+	//     写 token 期间路径不能被改名/删除/替换，按路径调用的 icacls 只能落在
+	//     已打开的这个文件上；Ready 回调/测试仍可用 os.ReadFile 读空文件；
+	//   - token 写入、fsync 与失败清理都走同一句柄，不按路径重开/删除；
+	//     清理用 FileDispositionInfo 标记删除，不会误删路径上的替换目标。
 	//
 	// 收紧失败(含拿不到 USERNAME、构造不出 icacls 授权参数)时拒绝启动:
-	// 那样启动的 daemon 会把 token 暴露给同机其他账户,不如不跑。空文件一并删掉,
-	// 不留「指向不存在的 daemon」的端口文件。
-	f, err := os.OpenFile(endpoint, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// 那样启动的 daemon 会把 token 暴露给同机其他账户,不如不跑。
+	ef, err := openEndpointFile(endpoint)
 	if err != nil {
-		return fmt.Errorf("daemon: 创建端口文件失败: %w", err)
+		return fmt.Errorf("daemon: 创建端口文件失败: %s: %w", endpoint, err)
 	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(endpoint)
-		return fmt.Errorf("daemon: 创建端口文件失败: %w", err)
-	}
+	defer ef.close()
 	if err := restrictEndpointFile(endpoint); err != nil {
-		if rmErr := os.Remove(endpoint); rmErr != nil {
+		if rmErr := ef.remove(); rmErr != nil {
 			return fmt.Errorf("daemon: %w; 删除刚创建的端口文件也失败(%v),文件仍在 %s,daemon 拒绝启动", err, rmErr, endpoint)
 		}
 		return fmt.Errorf("daemon: %w; 已删除刚创建的端口文件 %s,daemon 拒绝启动", err, endpoint)
@@ -264,26 +267,40 @@ func ServeWithOptions(endpoint string, idleTimeout, readTimeout time.Duration, o
 
 	if opts.Ready != nil {
 		if err := opts.Ready(); err != nil {
-			if rmErr := removeUnpublishedEndpoint(endpoint); rmErr != nil {
+			if rmErr := ef.removeEmpty(); rmErr != nil {
 				return fmt.Errorf("daemon: 启动就绪回调失败: %w; 清理未发布端口文件也失败: %v", err, rmErr)
 			}
 			return fmt.Errorf("daemon: 启动就绪回调失败: %w", err)
 		}
 	}
 
-	if err := os.WriteFile(endpoint, ipc.EndpointContent(ln.Addr().String(), token), 0o600); err != nil {
-		_ = os.Remove(endpoint)
-		return fmt.Errorf("daemon: 写端口文件失败: %w", err)
+	if err := ef.verifyPath(); err != nil {
+		if rmErr := ef.remove(); rmErr != nil {
+			return fmt.Errorf("daemon: 发布前核对端口文件失败: %w; 清理端口文件也失败: %v", err, rmErr)
+		}
+		return fmt.Errorf("daemon: 发布前核对端口文件失败: %w; 已清理本实例端口文件并拒绝启动", err)
 	}
-	// 写 token 用的是**重新打开**的句柄(前面收紧 ACL 时那个 f 已经关了)。
-	// 覆盖写本身不改 ACL,但「收紧」与「重开」之间理论上仍有被替换/重开的缝 ——
-	// 再收紧一次把它封死:此刻文件里已经是 token,绝不能让它停在未收紧的 ACL 上。
-	// 失败处理与第一次收紧一致:删除文件、拒绝启动,不留含 token 的残留。
+	if err := ef.writeAndSync(ipc.EndpointContent(ln.Addr().String(), token)); err != nil {
+		if rmErr := ef.remove(); rmErr != nil {
+			return fmt.Errorf("daemon: %w; 删除未发布的端口文件也失败(%v),文件仍在 %s,daemon 拒绝启动", err, rmErr, endpoint)
+		}
+		return fmt.Errorf("daemon: %w; 已删除未发布的端口文件 %s,daemon 拒绝启动", err, endpoint)
+	}
+	if err := ef.verifyPath(); err != nil {
+		if rmErr := ef.remove(); rmErr != nil {
+			return fmt.Errorf("daemon: 发布期间端口文件被替换或变成 reparse point: %w; 清理本实例端口文件也失败: %v", err, rmErr)
+		}
+		return fmt.Errorf("daemon: 发布期间端口文件被替换或变成 reparse point: %w; 已删除本实例端口文件并拒绝启动", err)
+	}
+	// 兼容既有契约:写 token 后再收紧一次（仍是同一个被锁定路径，无法被替换）。
 	if err := restrictEndpointFile(endpoint); err != nil {
-		if rmErr := os.Remove(endpoint); rmErr != nil {
+		if rmErr := ef.remove(); rmErr != nil {
 			return fmt.Errorf("daemon: %w; 删除端口文件也失败(%v),文件仍在 %s 且含 token,请手工删除;daemon 拒绝启动", err, rmErr, endpoint)
 		}
 		return fmt.Errorf("daemon: %w; 已删除含 token 的端口文件 %s,daemon 拒绝启动", err, endpoint)
+	}
+	if err := ef.close(); err != nil {
+		return fmt.Errorf("daemon: 关闭端口文件失败: %w; 请检查 %s 的 ACL 与占用情况", err, endpoint)
 	}
 
 	release()
@@ -1325,6 +1342,10 @@ func tokenOK(got, want string) bool {
 // 自带的,代价是它可能因本地化或权限失败 —— 那种情况现在**拒绝启动**(见 Serve):
 // 收紧不了 ACL 就意味着 token 可能被同机低权限进程读到,比起"带着暴露窗口继续跑",
 // 让调用方看到一条点名原因的错误更符合本项目「不静默做错事」的底线。
+//
+// 按路径调用的替换窗口由调用方持有的发布句柄封住（见 endpoint_windows.go）:
+// 句柄共享模式不含 WRITE/DELETE，收紧 ACL 到写 token/fsync 期间路径无法被
+// 写入/改名/删除/替换；Serve 调用本函数时必须保持该句柄打开。
 func restrictEndpointFile(endpoint string) error {
 	user := os.Getenv("USERNAME")
 	if user == "" {
@@ -1369,23 +1390,10 @@ func sameDir(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(ia, ib)
 }
 
-// removeUnpublishedEndpoint 清理 Ready 失败时仍为空的端口文件。
+// removeUnpublishedEndpoint 清理 Ready 失败时仍为空的端口文件（独立安全入口）。
 // 只有确认内容为空才删：若文件已被别的实例写入内容，宁可保留也不误删。
 func removeUnpublishedEndpoint(endpoint string) error {
-	b, err := os.ReadFile(endpoint)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	if strings.TrimSpace(string(b)) != "" {
-		return fmt.Errorf("端口文件已有内容，拒绝删除非空文件")
-	}
-	if err := os.Remove(endpoint); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
+	return removeEmptyEndpointPath(endpoint)
 }
 
 // removeIfOwned 保留只按地址判断的入口；生产路径用 removeIfOwnedInstance，

@@ -608,6 +608,14 @@ daemon 监听 `127.0.0.1`,端口写在一个**端口文件**里 —— 两行:�
 (`icacls /inheritance:r /grant:r <用户>:(R,W,D)`);收不紧(icacls 失败或拿不到 `USERNAME`)
 时 daemon **拒绝启动**并删除文件,而不是带着可被同机进程读到的 token 继续服务。
 
+端口文件的创建与发布全程持有**同一个句柄**(`internal/daemon/endpoint_windows.go`):
+`CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` + `GetFileInformationByHandle` 拒绝已是
+reparse point(符号链接/junction)或目录的端点;共享模式只有 `FILE_SHARE_READ`
+(不含 WRITE/DELETE),因此 ACL 收紧、Ready 回调到写 token/fsync 期间路径不能被写入、
+改名、删除或替换,按路径调用的 `icacls` 只能作用于已锁定的文件;token 写入与 fsync 也走同一句柄,
+不按路径重开。失败清理先关闭发布句柄,再按路径重开并用卷序列号 + 文件索引确认仍是本实例打开的文件
+才标记删除；路径若在关闭与重开之间被换成别的文件或 reparse point,清理会拒绝操作,不误删替换目标。
+
 它挡的是:**同机其他用户**,以及**沙箱进程**借 daemon 的身份执行命令。
 修之前端口文件只有一行明文地址、ACL 里还继承着 `CodexSandboxUsers:(I)(M)`,
 于是一个低权限沙箱进程读一下文件就能裸 socket 发一帧,以 daemon 属主身份跑任意命令
@@ -618,7 +626,8 @@ daemon 监听 `127.0.0.1`,端口写在一个**端口文件**里 —— 两行:�
 - **同一个用户的进程**。那种进程本来就能读你的文件、注入你的进程 —— 在 Windows 上无从
   防起,也不是本项目的威胁模型。**token 不是万能钥匙。**
 - **端口文件可被改写**。能写它的进程可以把它指向自己的监听器;ACL 收紧后那也仅限于当前用户,
-  与上一条同源。
+  与上一条同源。发布窗口内的 reparse point/替换防护针对的是沙箱组或其他账户把路径重定向到
+  别的目标:它们无法通过发布句柄的共享锁改名/删除/替换,拿不到受保护 DACL 的 token。
 
 若 `icacls` 收紧失败(权限或本地化问题),或环境里没有 `USERNAME` 因而构造不出授权参数,
 daemon 会删除端口文件并**拒绝启动**(`--serve` 退出码 1,错误里点名原因与处置)。
