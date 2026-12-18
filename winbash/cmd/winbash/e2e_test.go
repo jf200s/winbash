@@ -23,17 +23,92 @@ import (
 //
 // 注:本包的 TestMain 在 main_test.go(摘 WINBASH_SESSION 等),不要在这里再写一个。
 
-// buildWinbash 构建一个测试专用的可执行文件。
-func buildWinbash(t *testing.T) string {
-	t.Helper()
-	exe := filepath.Join(t.TempDir(), "winbash.exe")
+var (
+	sharedWinbashOnce   = sync.OnceValues(buildSharedWinbash)
+	sharedWinbashMu     sync.Mutex
+	sharedWinbashDir    string
+	sharedWinbashBuilds int
+)
+
+func buildSharedWinbash() (string, error) {
+	dir, err := os.MkdirTemp("", "winbash-e2e-build-*")
+	if err != nil {
+		return "", err
+	}
+	sharedWinbashMu.Lock()
+	sharedWinbashDir = dir
+	sharedWinbashBuilds++
+	sharedWinbashMu.Unlock()
+	exe := filepath.Join(dir, "winbash.exe")
 	cmd := exec.Command("go", "build", "-o", exe, ".")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("构建 winbash 失败: %v\n%s", err, stderr.String())
+		_ = os.RemoveAll(dir)
+		return "", fmt.Errorf("构建 winbash 失败: %v\n%s", err, stderr.String())
+	}
+	return exe, nil
+}
+
+func cleanupSharedWinbash() {
+	sharedWinbashMu.Lock()
+	dir := sharedWinbashDir
+	sharedWinbashMu.Unlock()
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+// buildWinbash 给每条用例一份共享构建产物的独立副本。
+func buildWinbash(t *testing.T) string {
+	t.Helper()
+	src, err := sharedWinbashOnce()
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	exe := filepath.Join(t.TempDir(), "winbash.exe")
+	in, err := os.Open(src)
+	if err != nil {
+		t.Fatalf("打开共享 winbash 构建产物失败: %v", err)
+	}
+	defer in.Close()
+	out, err := os.OpenFile(exe, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		t.Fatalf("创建测试 winbash 副本失败: %v", err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		t.Fatalf("复制测试 winbash 失败: %v", err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatalf("关闭测试 winbash 副本失败: %v", err)
 	}
 	return exe
+}
+
+func TestSharedWinbashBuildIsCopiedPerTest(t *testing.T) {
+	first := buildWinbash(t)
+	second := buildWinbash(t)
+	if first == second {
+		t.Fatalf("两条用例应各有独立副本: %s", first)
+	}
+	b1, err := os.ReadFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := os.ReadFile(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(b1, b2) || len(b1) == 0 {
+		t.Fatalf("副本内容不一致或为空: len=%d/%d", len(b1), len(b2))
+	}
+	sharedWinbashMu.Lock()
+	builds := sharedWinbashBuilds
+	sharedWinbashMu.Unlock()
+	if builds != 1 {
+		t.Fatalf("共享构建执行了 %d 次，期望 1 次", builds)
+	}
 }
 
 // benchEndpoint 给每次测试一个**独立**的端口文件。

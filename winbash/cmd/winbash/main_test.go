@@ -31,7 +31,9 @@ func TestMain(m *testing.M) {
 	// **具名**会话,白占一个名额,TestSessionLimitIsRejected 就会在第 16 个而不是第 17
 	// 个报上限 —— 而那条错误信息会把人引向"上限算错了",不是"环境没清干净"。
 	_ = os.Unsetenv("WINBASH_SESSION_NAME")
-	os.Exit(m.Run())
+	code := m.Run()
+	cleanupSharedWinbash()
+	os.Exit(code)
 }
 
 // run 现在接收 args 与 stdout/stderr,所以能直接在测试里驱动 —— 这填掉了审计报告
