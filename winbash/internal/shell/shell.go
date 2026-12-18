@@ -1175,6 +1175,13 @@ func (s *Session) EngineStatus() string {
 // Dir 返回会话当前的工作目录。cd 之后它会跟着变。
 func (s *Session) Dir() string { return s.runner.Dir }
 
+// ChangeDir applies a trusted request-level working directory without running
+// user shell code. In particular, it cannot invoke a user-defined cd function
+// or fire EXIT traps as the old `Run("cd ...")` bridge did.
+func (s *Session) ChangeDir(ctx context.Context, path string) error {
+	return s.runner.ChangeDir(ctx, builtins.ResolveShellPath(s.Dir(), path))
+}
+
 // SetStdinBytes 让紧随其后的那次 Run 从 b 读取 stdin(b 为空即立即 EOF)。
 //
 // **为什么必须交出管道读端,而不是把 b 包成 bytes.Reader 塞回去**:
