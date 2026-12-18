@@ -6,6 +6,7 @@
 # - shell: bash 在 windows runner 上就是 runner 自带的 Git Bash,与 smoke 脚本
 #   的运行前提一致(smoke-gitbash.sh 必须从真 Git Bash 跑)。
 # - 所有 Go 代码与 smoke-gitbash.sh 都在 winbash/ 子目录,run 步骤统一切过去。
+# - 只读权限且不保留 checkout 凭据;同一 PR 的新提交取消旧运行,不取消其他 PR 或 main。
 
 name: CI
 
@@ -14,6 +15,13 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
@@ -27,10 +35,12 @@ jobs:
         working-directory: winbash
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup Go(版本跟随 winbash/go.mod,不写死)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: winbash/go.mod
           # go.sum 不在仓库根而在 winbash/,不指对路径缓存会报「找不到依赖文件」

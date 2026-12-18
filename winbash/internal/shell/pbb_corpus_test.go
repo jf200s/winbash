@@ -85,7 +85,7 @@ var pbbCases = []pbbCase{
 	{"数组切片", "ARRAYS / (数组切片)", `a=(a b c d e); printf '%s\n' "${a[@]:1:3}"`, ""},
 	{"数组反转", "ARRAYS / Reverse an array", `a=(a b c); for ((i=${#a[@]}-1; i>=0; i--)); do printf '%s' "${a[i]}"; done; echo`, ""},
 	{"数组去重", "ARRAYS / Remove duplicate array elements", `a=(a b a c b); declare -A seen; o=(); for e in "${a[@]}"; do [[ -z ${seen[$e]} ]] && o+=("$e"); seen[$e]=1; done; printf '%s\n' "${o[*]}"`, ""},
-	{"关联数组键", "ARRAYS / (关联数组)", `declare -A m=([k1]=v1 [k2]=v2); printf '%s\n' "${#m[@]}"`, "README 的已知差异里已记:${#关联数组[@]} 恒返回 1(mvdan/sh 的缺口) —— 键列表与取值都是对的,只有计数不对"},
+	{"关联数组键", "ARRAYS / (关联数组)", `declare -A m=([k1]=v1 [k2]=v2); printf '%s\n' "${#m[@]}"`, ""},
 
 	// ---- VARIABLES ----
 	{"间接引用", "VARIABLES / Indirect expansion", `name=target; target="indirect-ok"; printf '%s\n' "${!name}"`, ""},

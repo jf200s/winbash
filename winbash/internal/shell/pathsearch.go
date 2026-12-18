@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"winbash/internal/winpath"
 	"winbash/internal/winprobe"
 )
 
@@ -47,7 +48,7 @@ func BuildSearchPath(realPath string) string {
 
 	// 把输入里的同一个目录去掉,再前置 —— 这样无论输入是什么样,
 	// 结果都是「usr\bin 恰好出现一次,而且在最前」。
-	parts := filepath.SplitList(realPath)
+	parts := winpath.Split(realPath)
 	kept := make([]string, 0, len(parts))
 	for _, p := range parts {
 		if p == "" {
@@ -59,9 +60,28 @@ func BuildSearchPath(realPath string) string {
 		kept = append(kept, p)
 	}
 	if len(kept) == 0 {
-		return extra
+		return quoteSearchPathEntry(extra)
 	}
-	return extra + string(filepath.ListSeparator) + strings.Join(kept, string(filepath.ListSeparator))
+	sep := string(filepath.ListSeparator)
+	if strings.ContainsRune(realPath, ';') {
+		sep = ";"
+	}
+	var b strings.Builder
+	b.WriteString(quoteSearchPathEntry(extra))
+	for _, p := range kept {
+		b.WriteString(sep)
+		b.WriteString(quoteSearchPathEntry(p))
+	}
+	return b.String()
+}
+
+// quoteSearchPathEntry restores the quoting that Split removed when an entry
+// itself contains a semicolon, so downstream PATH consumers keep its boundary.
+func quoteSearchPathEntry(entry string) string {
+	if !strings.ContainsRune(entry, ';') {
+		return entry
+	}
+	return `"` + entry + `"`
 }
 
 // gitBashProbe 把「静态候选 + 动态探测 + 缓存」收在一处。

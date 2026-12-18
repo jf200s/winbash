@@ -28,6 +28,7 @@ import (
 	"winbash/internal/procjob"
 	"winbash/internal/pwsh"
 	"winbash/internal/winmgmt"
+	"winbash/internal/winpath"
 )
 
 // dirOf 从 interp 的 handler context 里取当前目录(mvdan/sh 自己也是这么做的)。
@@ -186,7 +187,7 @@ func suspiciousPathEntry(e string) bool {
 // firstSuspiciousPathEntry 返回 PATH 值里首个疑似 MSYS 写法的条目,没有则空串。
 // 按源串里原样返回,警告里点名给使用者看。
 func firstSuspiciousPathEntry(p string) string {
-	for _, e := range strings.Split(p, ";") {
+	for _, e := range winpath.Split(p) {
 		if suspiciousPathEntry(e) {
 			return e
 		}
@@ -553,7 +554,7 @@ func (s *Session) needsOurWhich(name string) bool {
 		return false
 	}
 	// 进程 PATH 里没有,但我们的搜索路径(Git Bash 的 usr\bin + 真 PATH)里有。
-	// 走 locate 单入口,与判层/执行共享同一次扫描(以及负缓存);对这里的判定
+	// 走 locate 单入口,与判层/执行共享同一次扫描;对这里的判定
 	// 语义无影响 —— locate 调的就是同一个 Which,miss 也照样答"不归我们管"。
 	if lay, _ := locate(name, s.searchPath()); lay == layerPath {
 		return true
@@ -859,7 +860,7 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 		}
 		abs, ok = builtins.Which(target, searchPath)
 	} else {
-		// 裸名字:locate 那一次扫描的结果直接带走(含负缓存判出的 miss)。
+		// 裸名字:locate 那一次扫描的结果直接带走。
 		abs, ok = preAbs, preOK
 	}
 	if !ok {
@@ -1146,6 +1147,10 @@ func (s *Session) Close() error {
 	s.engineClosed = true
 	// fd 表(fd 3+)里的句柄:见 third_party/mvdan-sh/WINBASH-PATCH.md §5。
 	s.runner.CloseExtraFds()
+	// fd 表里的 dup 可能引用当前 stdin;先归还它们,再收 stdin 槽。
+	s.releaseStdin()
+	releaseSessionBuffer(&s.outBuf)
+	releaseSessionBuffer(&s.errBuf)
 	if s.engine == nil {
 		return nil
 	}
@@ -1293,6 +1298,19 @@ func (s *Session) closeStdin() {
 	s.stdin = f
 }
 
+// sessionBufferRetainLimit 是请求结束后允许保留的底层缓冲容量。小输出复用
+// 容量避免反复分配;超过阈值的输出在下一条请求前释放,不让一次长输出长期
+// 占着 daemon 会话的内存。
+const sessionBufferRetainLimit = 64 << 10
+
+func releaseSessionBuffer(b *bytes.Buffer) {
+	if b.Cap() > sessionBufferRetainLimit {
+		*b = bytes.Buffer{}
+		return
+	}
+	b.Reset()
+}
+
 // Run 执行一段脚本,返回 stdout、退出码和错误行。
 //
 // 退出码沿用 shell 惯例:0 成功,非零失败;语法解析失败返回 2。
@@ -1319,8 +1337,8 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 
 	s.jsonOut = jsonOut
 
-	s.outBuf.Reset()
-	s.errBuf.Reset()
+	releaseSessionBuffer(&s.outBuf)
+	releaseSessionBuffer(&s.errBuf)
 	s.stdout.Set(&s.outBuf)
 	s.stderr.Set(&s.errBuf)
 	defer func() {
@@ -1328,6 +1346,8 @@ func (s *Session) RunArgs(ctx context.Context, script string, args []string, jso
 		s.stderr.Set(nil)
 		// stdin 只属于这一次 Run:关掉读端,句柄才不会在 daemon 长驻期间累积。
 		s.closeStdin()
+		releaseSessionBuffer(&s.outBuf)
+		releaseSessionBuffer(&s.errBuf)
 	}()
 
 	// 复用会话的 parser(见 Session.parser 的注释):mvdan 文档明确 Parse 可反复

@@ -148,6 +148,11 @@ type daemon struct {
 
 	// 只预热一份、只交给一个会话。nil 保持惰性启动。
 	standby *pwsh.WarmSlot
+
+	// readSlots 限制同时读请求头的未鉴权连接数；frameBudget 限制所有连接
+	// 正在读 payload 与 JSON 解码期间占用的聚合字节数，防止慢连接/大帧堆积内存与 fd。
+	readSlots   chan struct{}
+	frameBudget *frameBudget
 }
 
 // Serve 在 endpoint(端口文件路径)上启动服务并阻塞,直到被 --stop 或空闲超时结束。
@@ -253,6 +258,9 @@ func ServeWithOptions(endpoint string, idleTimeout, readTimeout time.Duration, o
 		stopStop: stopStop,
 
 		shutdownDone: make(chan struct{}),
+
+		readSlots:   make(chan struct{}, maxReadConnections),
+		frameBudget: &frameBudget{limit: maxReadFrameBytes},
 	}
 	// 兜底清理。正常关停(shutdown/watchdog)会先把会话表摘空并逐条等 worker 退出,
 	// 这里就是空操作;真正兜住的是「Accept 因非关停原因报错」那条路径 —— 那时
@@ -304,7 +312,16 @@ func ServeWithOptions(endpoint string, idleTimeout, readTimeout time.Duration, o
 
 		// 每条连接一个 goroutine:并发是这条分支的核心目的(不同会话之间并行)。
 		// 同一会话内部仍然严格串行 —— 由该会话自己的队列 + worker 保证(见 sessionEntry)。
-		go d.handleConn(conn, readTimeout)
+		// 未鉴权连接先占 readSlots 槽位，名额已满时直接关闭，避免慢连接无限堆积 fd/goroutine。
+		select {
+		case d.readSlots <- struct{}{}:
+			go func() {
+				defer func() { <-d.readSlots }()
+				d.handleConn(conn, readTimeout)
+			}()
+		default:
+			closeConnGracefully(conn)
+		}
 	}
 }
 
@@ -492,8 +509,20 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 	if readTimeout > 0 {
 		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 	}
-	body, err := ipc.ReadMessage(conn)
+	n, err := ipc.ReadFrameHeader(conn)
 	if err != nil {
+		closeConnGracefully(conn)
+		return
+	}
+	// 分配 payload 前先占聚合帧预算；请求体在读取与 JSON 解码期间都计入，
+	// 解码完成（成功或失败）后释放。
+	if !d.frameBudget.acquire(int64(n)) {
+		closeConnGracefully(conn)
+		return
+	}
+	body, err := ipc.ReadFramePayload(conn, n)
+	if err != nil {
+		d.frameBudget.release(int64(n))
 		closeConnGracefully(conn)
 		return
 	}
@@ -503,6 +532,7 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 	_ = conn.SetReadDeadline(time.Time{})
 
 	req, err := ipc.DecodeRequest(body)
+	d.frameBudget.release(int64(n))
 	if err != nil {
 		// 单个连接的坏帧不该打死整个 daemon,也不该让这条连接永远挂着。
 		closeConnGracefully(conn)
@@ -518,6 +548,16 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 			Errors: []string{"daemon: 鉴权失败。token 随端口文件一起生成,只有本用户的 winbash client 读得到它;" +
 				"若你确是本用户,重跑一次命令即可(会连上新 daemon)"},
 			Exit: 1,
+		})
+		closeConnGracefully(conn)
+		return
+	}
+
+	if err := ipc.ValidateSessionName(req.Session); err != nil {
+		_ = writeResponse(conn, ipc.Response{
+			OK:     false,
+			Errors: []string{"daemon: " + err.Error()},
+			Exit:   2,
 		})
 		closeConnGracefully(conn)
 		return
