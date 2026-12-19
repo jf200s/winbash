@@ -75,6 +75,29 @@ func TestReadEndpointRejectsEmptyFile(t *testing.T) {
 	}
 }
 
+func TestReadEndpointRejectsNonLoopbackAddress(t *testing.T) {
+	dir := t.TempDir()
+	for _, addr := range []string{"192.0.2.1:62615", "localhost:62615", "127.0.0.1:0"} {
+		ep := filepath.Join(dir, "wb-"+strings.ReplaceAll(addr, ":", "-")+".port")
+		if err := os.WriteFile(ep, []byte(addr+"\ntoken\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readEndpoint(ep); err == nil {
+			t.Fatalf("readEndpoint accepted unsafe address %q", addr)
+		}
+	}
+}
+
+func TestReadEndpointRejectsOversizedFile(t *testing.T) {
+	ep := filepath.Join(t.TempDir(), "wb.port")
+	if err := os.WriteFile(ep, append([]byte("127.0.0.1:62615\n"), make([]byte, maxEndpointBytes)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readEndpoint(ep); err == nil {
+		t.Fatal("oversized endpoint file must be rejected")
+	}
+}
+
 // forgetStaleEndpoint 只在文件**仍属于失败的那一代实例**（地址与 token 都一致）
 // 时才删 —— 否则会删掉新 daemon 的端口文件，把它变成"谁也找不到"的孤儿
 // （与 daemon 侧 removeIfOwnedInstance 是同一个理由）。
