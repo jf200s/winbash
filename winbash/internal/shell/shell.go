@@ -379,6 +379,17 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 	pathext := ""
 	if pathextVar.IsSet() {
 		pathext = pathextVar.String()
+	} else {
+		// Windows environment names are case-insensitive. mvdan keeps shell
+		// variable names as written, so also find a lower/mixed-case inherited
+		// PATHEXT rather than silently falling back to a stale process value.
+		hc.Env.Each(func(name string, vr expand.Variable) bool {
+			if strings.EqualFold(name, "PATHEXT") && vr.IsSet() {
+				pathext = vr.String()
+				return false
+			}
+			return true
+		})
 	}
 	exts := builtins.PathExts(pathext)
 	ctx = builtins.WithPathExt(ctx, pathext)
