@@ -163,6 +163,35 @@ type result struct {
 	Errors []string `json:"errors"`
 }
 
+// marshalEnvelopeWithinBudget always returns a parseable envelope.  Near the
+// limit, completion/stop metadata can add bytes after the per-item accounting
+// has passed; compacting the results is safer than returning an empty stdout.
+func marshalEnvelopeWithinBudget(env Envelope) ([]byte, bool, error) {
+	b, err := json.Marshal(env)
+	if err != nil || len(b) <= maxOutput {
+		return b, false, err
+	}
+	compact := env
+	compact.Results = []result{}
+	compact.CompletedCount = 0
+	compact.FirstExit = 0
+	compact.FailedIndex = nil
+	compact.Detail = ""
+	if compact.Reason == "" || compact.Reason == ReasonCompleted {
+		compact.Reason = ReasonResultOverflow
+		compact.StoppedAt = nil
+		compact.ExecutionUncertain = false
+	}
+	b, err = json.Marshal(compact)
+	if err != nil {
+		return nil, true, err
+	}
+	if len(b) > maxOutput {
+		return nil, true, fmt.Errorf("compact envelope exceeds 8 MiB (%d bytes)", len(b))
+	}
+	return b, true, nil
+}
+
 // RunEnvelope 与 Run 同样顺序执行脚本，但输出带版本和进度的单个 JSON 对象。
 // 旧数组模式（Run）的字节输出保持不变。停止时保留此前已完成的 results，
 // 而不是像旧模式那样整批输出为空；未执行与结果缺失由 stopped_at /
@@ -182,12 +211,12 @@ func RunEnvelope(ctx context.Context, scripts []string, run func(context.Context
 		env.Detail = detail
 		env.ExecutionUncertain = uncertain
 		env.CompletedCount = len(env.Results)
-		b, err := json.Marshal(env)
+		b, compacted, err := marshalEnvelopeWithinBudget(env)
 		if err != nil {
 			return "", 1, []string{"--batch: 结果封套编码失败: " + err.Error()}
 		}
-		if len(b) > maxOutput {
-			return "", 1, []string{fmt.Sprintf("--batch: 结果封套超过 8 MiB (%d 字节)", len(b))}
+		if compacted {
+			return string(b), 1, []string{"--batch: " + detail + " (结果已压缩为最小封套)"}
 		}
 		return string(b), 1, []string{"--batch: " + detail}
 	}
@@ -262,12 +291,12 @@ func RunEnvelope(ctx context.Context, scripts []string, run func(context.Context
 
 	env.Reason = ReasonCompleted
 	env.CompletedCount = len(env.Results)
-	b, err := json.Marshal(env)
+	b, compacted, err := marshalEnvelopeWithinBudget(env)
 	if err != nil {
 		return "", 1, []string{"--batch: 结果封套编码失败: " + err.Error()}
 	}
-	if len(b) > maxOutput {
-		return "", 1, []string{fmt.Sprintf("--batch: 结果封套超过 8 MiB (%d 字节)", len(b))}
+	if compacted {
+		return string(b), 1, []string{"--batch: 结果封套超过 8 MiB，已返回最小可解析封套"}
 	}
 	return string(b), env.FirstExit, nil
 }
