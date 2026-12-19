@@ -111,7 +111,10 @@ func writeCapabilities(w io.Writer, asJSON bool) error {
 			return err
 		}
 		b = append(b, '\n')
-		_, err = w.Write(b)
+		n, err := w.Write(b)
+		if err == nil && n != len(b) {
+			return io.ErrShortWrite
+		}
 		return err
 	}
 	var b strings.Builder
@@ -120,6 +123,10 @@ func writeCapabilities(w io.Writer, asJSON bool) error {
 	fmt.Fprintf(&b, "platform=%s\n", report.Platform)
 	fmt.Fprintf(&b, "output_modes=%s\n", strings.Join(report.OutputModes, ","))
 	fmt.Fprintf(&b, "features=%s\n", strings.Join(report.Features, ","))
-	_, err := io.WriteString(w, b.String())
+	p := []byte(b.String())
+	n, err := w.Write(p)
+	if err == nil && n != len(p) {
+		return io.ErrShortWrite
+	}
 	return err
 }

@@ -151,7 +151,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprint(stdout, shortHelpText)
+			if err := writeOutput(stdout, "--help", []byte(shortHelpText), stderr); err != nil {
+				return 1
+			}
 			return 0
 		}
 		// 不认识的 flag 一律非零退出(项目底线)。
@@ -176,7 +178,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "winbash: --version 是独立的本地信息命令,不能与其他参数或位置参数同用")
 			return 2
 		}
-		fmt.Fprintf(stdout, "winbash version=%s protocol=%d\n", programVersion(), ipc.ProtoVersion)
+		if err := writeOutput(stdout, "--version", []byte(fmt.Sprintf("winbash version=%s protocol=%d\n", programVersion(), ipc.ProtoVersion)), stderr); err != nil {
+			return 1
+		}
 		return 0
 	}
 	if capabilities {
