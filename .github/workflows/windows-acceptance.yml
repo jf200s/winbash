@@ -39,12 +39,17 @@ jobs:
           go-version-file: winbash/go.mod
           cache-dependency-path: winbash/go.sum
       - name: Record environment and matrix labels
+        env:
+          SEED: ${{ github.event.inputs.seed || '20261219' }}
         run: |
           mkdir -p acceptance
-          seed="${{ github.event.inputs.seed || '20261219' }}"
+          if [[ ! "$SEED" =~ ^[0-9]+$ ]]; then
+            echo "seed must contain only decimal digits" >&2
+            exit 2
+          fi
           {
             echo "windows-x64-native: RAN (runner: windows-latest)"
-            echo "seed: $seed"
+            echo "seed: $SEED"
             echo "GOOS/GOARCH: $(go env GOOS)/$(go env GOARCH)"
             echo "windows-arm64-build: COMPILE_ONLY (ordinary ci.yml cross-build; native job runs separately)"
             echo "windows-arm64-native: see native-arm64 job (RAN or SKIP/UNVERIFIED)"
