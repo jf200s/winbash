@@ -202,6 +202,11 @@ type Request struct {
 	// 旧 daemon 不认识本字段会当成没写 —— 位置参数被静默扔掉,正是「不静默做错事」
 	// 要消灭的形态,所以 ProtoVersion 随本字段升到 5,两端都响亮拒绝错配。
 	Args []string `json:"args,omitempty"`
+
+	// BatchCompression is an explicit opt-in for machine-readable batch envelopes.
+	// Empty means identity, preserving old clients and human output. Older daemons
+	// may ignore this optional hint; the client accepts their identity response.
+	BatchCompression string `json:"batch_compression,omitempty"`
 }
 
 // Response 是 daemon 返回给客户端的一条结果。
@@ -222,6 +227,10 @@ type Response struct {
 	// Auth 标明这次失败是**鉴权**失败 —— 客户端据此决定"换个 daemon 重连"
 	// 还是"重试",而不是把 401 当成脚本本身跑失败了。
 	Auth bool `json:"auth,omitempty"`
+
+	// ContentEncoding is set only when Out contains an opt-in compressed batch envelope.
+	ContentEncoding   string `json:"content_encoding,omitempty"`
+	UncompressedBytes int    `json:"uncompressed_bytes,omitempty"`
 }
 
 // CheckProto 判断对端的协议版本是否与本端一致,不一致返回可操作的错误。

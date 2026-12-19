@@ -87,6 +87,112 @@ func TestScriptBatchEnvelopeE2E(t *testing.T) {
 	}
 }
 
+func TestScriptBatchCompressRejectsOptions(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--batch-compress"}, "--batch"},
+		{[]string{"--batch", "--batch-compress"}, "--batch-envelope"},
+		{[]string{"--batch-envelope", "--batch-compress"}, "--batch"},
+	} {
+		args := append([]string{"--endpoint", tmpEndpoint(t)}, tc.args...)
+		code, out, stderr := runCLI(t, args...)
+		if code != 2 || out != "" || !strings.Contains(stderr, tc.want) {
+			t.Errorf("%v: exit=%d stdout=%q stderr=%q want %q", args, code, out, stderr, tc.want)
+		}
+	}
+}
+
+func TestScriptBatchCompressE2E(t *testing.T) {
+	exe, ep := buildWinbash(t), benchEndpoint(t)
+	defer runWinbash(t, exe, ep, "--stop")
+	invoke := func(input string, nested bool, extra ...string) (string, string) {
+		t.Helper()
+		args := append([]string{"--endpoint", ep, "--batch", "--batch-envelope"}, extra...)
+		cmd := exec.Command(exe, args...)
+		if nested {
+			cmd.Env = append(os.Environ(), shell.EnvNested+"=1")
+		}
+		cmd.Stdin = strings.NewReader(input)
+		var out, errs bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errs
+		err := cmd.Run()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 0 {
+			t.Fatalf("%v want exit 0, got %v (%v) stdout=%q stderr=%q", args, cmd.ProcessState, err, out.String(), errs.String())
+		}
+		return out.String(), errs.String()
+	}
+
+	bigScripts := make([]string, 8)
+	for i := range bigScripts {
+		bigScripts[i] = "echo " + strings.Repeat("a", 1024)
+	}
+	bigInput, err := json.Marshal(bigScripts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallInput, err := json.Marshal([]string{"echo ok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		input     string
+		wantCount int
+		wantOut   string
+	}{
+		{"compressible", string(bigInput), 8, strings.Repeat("a", 1024) + "\n"},
+		{"identity-small", string(smallInput), 1, "ok\n"},
+	} {
+		plain, plainDiag := invoke(tc.input, false)
+		if plainDiag != "" {
+			t.Fatalf("%s plain stderr=%q", tc.name, plainDiag)
+		}
+		compressed, compressedDiag := invoke(tc.input, false, "--batch-compress")
+		if compressedDiag != "" {
+			t.Fatalf("%s compressed stderr=%q", tc.name, compressedDiag)
+		}
+		if compressed != plain {
+			t.Fatalf("%s compressed stdout differs from plain output", tc.name)
+		}
+		var env struct {
+			Version        int    `json:"version"`
+			TotalCount     int    `json:"total_count"`
+			CompletedCount int    `json:"completed_count"`
+			Reason         string `json:"reason"`
+			Results        []struct {
+				Stdout string `json:"stdout"`
+			} `json:"results"`
+		}
+		if err := json.Unmarshal([]byte(compressed), &env); err != nil {
+			t.Fatalf("%s invalid envelope: %v\n%s", tc.name, err, compressed)
+		}
+		if env.Version != 1 || env.TotalCount != tc.wantCount || env.CompletedCount != tc.wantCount ||
+			env.Reason != "completed" || len(env.Results) != tc.wantCount {
+			t.Fatalf("%s unexpected envelope: %+v", tc.name, env)
+		}
+		for i := range env.Results {
+			if env.Results[i].Stdout != tc.wantOut {
+				t.Fatalf("%s result %d stdout=%q want=%q", tc.name, i, env.Results[i].Stdout, tc.wantOut)
+			}
+		}
+	}
+
+	plain, plainDiag := invoke(string(bigInput), false)
+	if plainDiag != "" {
+		t.Fatalf("plain big stderr=%q", plainDiag)
+	}
+	nested, nestedDiag := invoke(string(bigInput), true, "--batch-compress")
+	if nestedDiag != "" {
+		t.Fatalf("nested compressed stderr=%q", nestedDiag)
+	}
+	if nested != plain {
+		t.Fatal("nested --batch-compress output differs from plain envelope")
+	}
+}
+
 func TestScriptBatchEnvelopeRejectsOptions(t *testing.T) {
 	for _, args := range [][]string{
 		{"--serve"}, {"-c", "echo hi"}, {"--json"}, {"--json-batch", "-c", "sys os"},

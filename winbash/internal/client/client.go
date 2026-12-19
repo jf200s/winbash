@@ -109,6 +109,11 @@ func ScriptBatchEnvelope() Option {
 	return func(r *ipc.Request) { r.Op = ipc.OpScriptBatchEnvelope }
 }
 
+// BatchCompression enables an opt-in compressed batch envelope response.
+func BatchCompression(encoding string) Option {
+	return func(r *ipc.Request) { r.BatchCompression = encoding }
+}
+
 // StrictCwd 要求 daemon 验证当前目录绝对路径且进入成功后才执行脚本。
 func StrictCwd() Option { return func(r *ipc.Request) { r.StrictCwd = true } }
 
@@ -139,6 +144,9 @@ func RunTimeout(endpoint, script, cwd string, jsonOut bool, timeout, idle time.D
 	// 再忽略与"根本没展开"是两回事 —— 后者会让新增的 Option 静默失效。
 	for _, o := range opts {
 		o(&req)
+	}
+	if req.BatchCompression != "" && req.Op != ipc.OpScriptBatchEnvelope {
+		return ipc.Response{Exit: 2, Errors: []string{"client: batch compression 仅支持 --batch-envelope"}}, nil
 	}
 	if err := ipc.ValidateSessionName(req.Session); err != nil {
 		return ipc.Response{Exit: 2, Errors: []string{"client: " + err.Error()}}, nil
@@ -654,6 +662,18 @@ func exchange(conn net.Conn, req ipc.Request, timeout time.Duration) (ipc.Respon
 	resp, derr := ipc.DecodeResponse(raw)
 	if derr != nil {
 		return ipc.Response{}, derr
+	}
+	if resp.ContentEncoding != "" {
+		if req.Op != ipc.OpScriptBatchEnvelope || req.BatchCompression == "" || resp.ContentEncoding != req.BatchCompression {
+			return ipc.Response{}, fmt.Errorf("client: compressed response was not negotiated for op %q", req.Op)
+		}
+		decoded, err := scriptbatch.DecompressEnvelope(resp.Out, resp.ContentEncoding, resp.UncompressedBytes)
+		if err != nil {
+			return ipc.Response{}, fmt.Errorf("client: 解压批量响应失败: %w；命令可能已执行，副作用可能已发生，结果未交付，请勿自动重试", err)
+		}
+		resp.Out = decoded
+		resp.ContentEncoding = ""
+		resp.UncompressedBytes = 0
 	}
 	// stdin 的源端错误作为一行警告带回去:命令本身可能已经成功,但它的输入
 	// 不完整 —— 这件事必须让使用者知道,而不是让退出码替它说话。

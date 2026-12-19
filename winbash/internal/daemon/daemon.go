@@ -586,6 +586,12 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 		return
 	}
 
+	if req.BatchCompression != "" && req.Op != ipc.OpScriptBatchEnvelope {
+		_ = writeResponse(conn, ipc.Response{Exit: 2, Errors: []string{"daemon: batch compression 仅支持 --batch-envelope"}})
+		closeConnGracefully(conn)
+		return
+	}
+
 	// op 分派先做,而且**不经会话队列** —— 否则 --status/--stop 会被一条长命令
 	// 饿死(以前靠 client 侧 5s 上限扛着,并发后应该真的不排队)。
 	switch req.Op {
@@ -622,6 +628,11 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 		// 原先没有 default,op="restart" 这类值会静默落到执行路径上(实测过)。
 
 	case ipc.OpScriptBatch, ipc.OpScriptBatchEnvelope:
+		if req.BatchCompression != "" && req.BatchCompression != scriptbatch.CompressionZlib {
+			_ = writeResponse(conn, ipc.Response{Exit: 2, Errors: []string{"daemon: 不支持的 batch compression " + req.BatchCompression}})
+			closeConnGracefully(conn)
+			return
+		}
 		if req.JSON || len(req.Args) != 0 || req.StdinLen != 0 || (req.StdinMode != "" && req.StdinMode != ipc.StdinNone) {
 			_ = writeResponse(conn, ipc.Response{Exit: 2, Errors: []string{"daemon: --batch 不接受 --json、位置参数或脚本 stdin"}})
 			closeConnGracefully(conn)
@@ -1089,12 +1100,26 @@ func (d *daemon) runJob(e *sessionEntry, j job) {
 		stopStdin()
 	}
 
-	_ = writeResponse(conn, ipc.Response{
+	resp := ipc.Response{
 		OK:     exit == 0,
 		Out:    []byte(out),
 		Errors: append(note, errs...),
 		Exit:   exit,
-	})
+	}
+	if req.BatchCompression != "" && req.Op == ipc.OpScriptBatchEnvelope {
+		if compressed, ok, err := scriptbatch.CompressEnvelope(resp.Out, req.BatchCompression); err != nil {
+			resp.OK = false
+			if resp.Exit == 0 {
+				resp.Exit = 1
+			}
+			resp.Errors = append(resp.Errors, "daemon: batch compression failed: "+err.Error())
+		} else if ok {
+			resp.ContentEncoding = req.BatchCompression
+			resp.UncompressedBytes = len(resp.Out)
+			resp.Out = compressed
+		}
+	}
+	_ = writeResponse(conn, resp)
 	closeConnGracefully(conn)
 }
 

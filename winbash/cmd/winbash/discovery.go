@@ -67,6 +67,7 @@ var capabilityFeatures = []string{
 	"args",
 	"batch",
 	"batch-envelope",
+	"batch-compress",
 	"capabilities",
 	"detach",
 	"endpoint",

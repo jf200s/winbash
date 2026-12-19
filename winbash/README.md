@@ -58,6 +58,7 @@ go build -o winbash.exe ./cmd/winbash
 | `--capabilities` | 打印本地能力清单：版本、协议版本、平台、稳定排序的 `features` 与 `output_modes`。配 `--json`（或 `-j`）输出 schema=1 的 JSON 对象；纯本地、无副作用，只允许搭配 `--json`，不能与管理动作、脚本或其他参数同用 |
 | `--batch` | 从 stdin 读 UTF-8 JSON 脚本数组；一批只用一个 CLI 进程、一次请求，按输入顺序返回结果数组。见「批量脚本」 |
 | `--batch-envelope` | 仅与 `--batch` 同用：stdout 改为 schema=1 的**版本化结果封套**（`version` / `results` / `completed_count` / `stopped_at` / `reason` / `execution_uncertain` / `first_exit` / `failed_index`），在取消或结果超限时保留已完成进度并区分「结果缺失」与「未执行」。不带该旗标时旧数组输出字节不变。见「批量脚本」 |
+| `--batch-compress` | 与 `--batch --batch-envelope` 同用；只压缩 daemon↔client 传输，stdout 仍输出原 JSON，压缩无收益时保持未压缩。 |
 | `-c` / `--script` | 要执行的脚本(也可以直接写位置参数:`winbash ls -l`)。**-c 后面的位置参数**按真 bash 语义绑成 $0/$1…(`winbash -c 'echo $0 $1' foo bar` 输出 `foo bar`,与 `bash -c` 及脚本文件路径的绑法一致;修之前它们被静默扔掉)。参数按参数传,引号与空格原样保留。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,不会顺带执行脚本 |
 | `--json` / `-j` | 输出类型化 JSON 数组。与 `--detach` 同用时,父进程 stdout 改为单个状态对象(`pid` / `log` / `wait`,等待时另带 `exit`),子进程的实际输出仍进日志。**是整次调用的开关,写在 `-c` 之前**。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,`--status` 的输出也不是 JSON |
 | `--serve` | 前台运行 daemon |
@@ -442,7 +443,7 @@ BRE 这一条是修过的:**早先默认按整串字面匹配**,于是这几个�
 - 从文件或管道读到 EOF 后才提交。先校验整个数组格式（1–256 条非空字符串，不能含 NUL，输入最多 1 MiB），再逐项解析执行。脚本本身拿到空 stdin。不能与 `-c`、位置参数、管理动作、`--detach`、`--wait`、`--json` 或 `--json-batch` 同用。
 - 一批对应一个长度前缀请求帧（`op=script-batch`），在同一会话中顺序执行，排队和执行共享一次 `--timeout` 预算，结果收齐后一次返回，不是交互流。目录仅在批首对齐，变量和目录变化会传给下一项。`--fresh` 作用于整批，`--session` 指定持久会话，二者互斥。嵌套调用照旧在本地一次性会话运行。
 - 超时、取消或编码后的结果超过 8 MiB 时不再启动剩余项。批次不是事务，已发生的副作用不会回滚。遇到传输、写出或结果超限错误，可能拿不到完整结果；请检查进程退出码及 stderr，不要自动重放。旧 daemon 不认识新操作时先执行 `winbash --stop`。
-- **可选版本化封套（`--batch-envelope`）**：与 `--batch` 同用，stdout 改为单个 JSON 对象，旧 `--batch` 数组输出保持字节兼容。字段：`version`（当前 1）、`total_count`、`results`（只含已拿到完整结果的记录，格式同旧数组项）、`completed_count`（`== len(results)`）、`stopped_at`（0 基停止下标，全部完成为 `null`）、`reason`（`completed` / `cancelled` / `result_overflow` / `result_missing`）、`detail`、`execution_uncertain`、`first_exit`（`results` 中首个非零退出码，无则 0）、`failed_index`（`results` 中首个非零项下标，无则 `null`）。
+- **可选版本化封套（`--batch-envelope`）**：与 `--batch` 同用，stdout 改为单个 JSON 对象，旧 `--batch` 数组输出保持字节兼容。`--batch-compress` 仅对 daemon↔client 的封套传输启用 `zlib-json-v1`，客户端解压后 stdout 仍是同一份 JSON；默认关闭、压缩无净收益时回退未压缩，也不会提高 8 MiB 的逻辑结果上限。字段：`version`（当前 1）、`total_count`、`results`（只含已拿到完整结果的记录，格式同旧数组项）、`completed_count`（`== len(results)`）、`stopped_at`（0 基停止下标，全部完成为 `null`）、`reason`（`completed` / `cancelled` / `result_overflow` / `result_missing`）、`detail`、`execution_uncertain`、`first_exit`（`results` 中首个非零退出码，无则 0）、`failed_index`（`results` 中首个非零项下标，无则 `null`）。
   - `execution_uncertain=true` 表示 `stopped_at` 指向的脚本**已经启动但结果缺失**（取消/超限/编码失败），副作用可能已发生；`false` 表示该脚本尚未启动，且 `stopped_at` 之后的所有下标确定**未执行**。完整完成时 `stopped_at=null`、`execution_uncertain=false`。
   - 封套预算会预留外层元数据余量，结果接近 8 MiB 时可能提前停止以保住已完成 `results`。极端情况下仅省略 `detail` 以保持 JSON 可解析，不改写 `reason`/`stopped_at`/`execution_uncertain`/`results`；原始诊断仍在 stderr。
   - 非零退出但整批仍执行完时 `reason=completed`、`first_exit`/`failed_index` 给出第一处非零；CLI 退出码沿用首个非零（提前停止时为 1）。协议上是显式 `op=script-batch-envelope`，旧 daemon 会明确拒绝而不会伪装成旧数组。
