@@ -328,7 +328,31 @@ func (c *Conn) call(ctx context.Context, req request) (response, error) {
 		// 仍在发送执行帧前分组，不能等到脚本已开始派生。
 		jobErr = c.job.Prepare(c.cmd.Process)
 	}
-	if err := writeFrame(c.stdin, body); err != nil {
+	// StdinPipe 的 Write 可能在 pwsh 不再读取 stdin 时一直阻塞(例如上一条
+	// 脚本卡在 native 子进程里)。直接同步写会让 ctx 的 deadline 永远无法生效，
+	// 也会一直占住 mu 使 Close/重建无法推进。writeFrameContext 在取消时关闭
+	// 管道，让 os.File 的阻塞写返回；即使底层 writer 不响应 Close，调用方也会
+	// 先返回并把连接标记为 dead，而不是继续等待写入完成。
+	if err := writeFrameContext(ctx, c.stdin, body); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			c.dead.Store(true)
+			if !ping && jobErr == nil {
+				jobErr = c.job.Terminate()
+			}
+			if ping || jobErr != nil {
+				if killErr := c.cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+					jobErr = errors.Join(jobErr, fmt.Errorf("直接终止引擎也失败: %w", killErr))
+				}
+			}
+			go func() { _ = c.Close() }()
+			if ping {
+				return response{}, fmt.Errorf("pwsh: 握手取消: %w", errors.Join(ctx.Err(), jobErr))
+			}
+			if jobErr != nil {
+				return response{}, fmt.Errorf("pwsh: 写请求取消: %w (后代可能仍在运行: %w)", ctx.Err(), jobErr)
+			}
+			return response{}, fmt.Errorf("pwsh: 写请求取消: %w (未继承当前 Job 的后代可能仍在运行)", ctx.Err())
+		}
 		c.dead.Store(true)
 		return response{}, fmt.Errorf("pwsh: 写请求失败: %w%s", err, c.stderr.hint())
 	}
@@ -441,12 +465,46 @@ func (c *Conn) Calls() int {
 func (c *Conn) Dead() bool { return c.dead.Load() }
 
 func writeFrame(w io.Writer, body []byte) error {
+	if len(body) == 0 || len(body) > maxFrameBytes {
+		return fmt.Errorf("pwsh: 请求帧长度不合理(%d 字节)", len(body))
+	}
 	var hdr [4]byte
 	binary.LittleEndian.PutUint32(hdr[:], uint32(len(body)))
 	if err := writeFull(w, hdr[:]); err != nil {
 		return err
 	}
 	return writeFull(w, body)
+}
+
+// writeFrameContext writes one frame without allowing a blocked pipe write to
+// outlive the caller's context. Closing an os/exec StdinPipe is the supported
+// way to interrupt a writer blocked because the child stopped reading stdin.
+// The write itself runs in a buffered goroutine so the cancellation path never
+// waits for an arbitrary io.WriteCloser.Close implementation. A caller that
+// gets a context error must discard the connection: the frame may have been
+// partially (or fully) committed before cancellation won the race.
+func writeFrameContext(ctx context.Context, w io.WriteCloser, body []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Closing the pipe from an AfterFunc wakes a blocked Write. stop prevents
+	// that close once the frame has completed normally.
+	stop := context.AfterFunc(ctx, func() { _ = w.Close() })
+	defer stop()
+
+	done := make(chan error, 1)
+	go func() { done <- writeFrame(w, body) }()
+	select {
+	case err := <-done:
+		// If cancellation raced with completion, report cancellation so callers
+		// never reuse a connection whose request outcome is ambiguous.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // writeFull honors io.Writer's short-write contract. Pipes normally complete

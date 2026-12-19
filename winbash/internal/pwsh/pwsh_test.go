@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -307,6 +308,80 @@ func TestWriteFramePreservesWriteError(t *testing.T) {
 	sentinel := errors.New("boom")
 	if err := writeFrame(frameErrorWriter{err: sentinel}, []byte("abc")); !errors.Is(err, sentinel) {
 		t.Fatalf("want sentinel write error, got %v", err)
+	}
+}
+
+func TestWriteFrameRejectsInvalidRequestSize(t *testing.T) {
+	for _, body := range [][]byte{nil, make([]byte, maxFrameBytes+1)} {
+		var buf bytes.Buffer
+		if err := writeFrame(&buf, body); err == nil {
+			t.Fatalf("body length %d was accepted", len(body))
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("invalid body length %d wrote %d bytes", len(body), buf.Len())
+		}
+	}
+}
+
+// blockedWriteCloser models a StdinPipe whose child stopped reading. Close
+// unblocks Write, matching os/exec's pipe behavior without requiring pwsh on
+// the test host.
+type blockedWriteCloser struct {
+	closed chan struct{}
+	once   sync.Once
+	closer io.Closer
+}
+
+func (w *blockedWriteCloser) Write([]byte) (int, error) {
+	<-w.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (w *blockedWriteCloser) Close() error {
+	w.once.Do(func() { close(w.closed) })
+	if w.closer != nil {
+		return w.closer.Close()
+	}
+	return nil
+}
+
+func TestWriteFrameContextHonorsDeadlineWhenWriterBlocks(t *testing.T) {
+	w := &blockedWriteCloser{closed: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+
+	started := time.Now()
+	err := writeFrameContext(ctx, w, []byte("request"))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want deadline error, got %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("blocked write ignored context for %s", elapsed)
+	}
+	select {
+	case <-w.closed:
+		// The cancellation hook must close the pipe to wake writeFrame.
+	case <-time.After(time.Second):
+		t.Fatal("context cancellation did not close the blocked writer")
+	}
+}
+
+func TestPwshCallHonorsDeadlineWhenStdinWriteBlocks(t *testing.T) {
+	c := startConn(t)
+	c.stdin = &blockedWriteCloser{closed: make(chan struct{}), closer: c.stdin}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	started := time.Now()
+	_, err := c.call(ctx, request{Op: "run", Script: "1"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want deadline error from blocked stdin, got %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("blocked stdin ignored context for %s", elapsed)
+	}
+	if !c.Dead() {
+		t.Fatal("blocked write must invalidate the connection")
 	}
 }
 

@@ -108,6 +108,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&capabilities, "capabilities", false, "打印版本化能力清单并退出(本地操作,不连接 daemon);可配 --json")
 	batch := fs.Bool("batch", false, "从 stdin 读取 UTF-8 JSON 脚本数组，一次请求按顺序执行并返回结果数组")
 	batchEnvelope := fs.Bool("batch-envelope", false, "与 --batch 同用：输出带版本与进度的 JSON 结果封套（旧数组模式不变）")
+	batchCompress := fs.Bool("batch-compress", false, "与 --batch-envelope 同用：仅压缩 daemon↔client 传输，stdout 仍为 JSON")
 	fs.StringVar(&script, "c", "", "要执行的脚本")
 	fs.StringVar(&script, "script", "", "要执行的脚本(同 -c)")
 	fs.BoolVar(&jsonOut, "json", false, "输出类型化 JSON")
@@ -313,8 +314,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// `--json --status` 同样把 --json 静默吞掉。与上面 --fresh/--session 的守卫同一原则:
 	// --serve/--stop/--status 只用于 daemon 管理,组合不合法就响亮拒绝。
 	scriptGiven := explicit["c"] || explicit["script"] || len(fs.Args()) > 0
-	if *batchEnvelope && !*batch {
-		fmt.Fprintln(stderr, "winbash: --batch-envelope 只能与 --batch 同用")
+	if (*batchEnvelope || *batchCompress) && !*batch {
+		fmt.Fprintln(stderr, "winbash: --batch-envelope/--batch-compress 只能与 --batch 同用")
+		return 2
+	}
+	if *batchCompress && !*batchEnvelope {
+		fmt.Fprintln(stderr, "winbash: --batch-compress 只能与 --batch-envelope 同用")
 		return 2
 	}
 	if *batch && (scriptGiven || serve || stop || status || detach || wait.count != 0 || *jsonBatch || jsonOut) {
@@ -461,6 +466,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *batch {
 		if *batchEnvelope {
 			opts = append(opts, client.ScriptBatchEnvelope())
+			if *batchCompress {
+				opts = append(opts, client.BatchCompression(scriptbatch.CompressionZlib))
+			}
 		} else {
 			opts = append(opts, client.ScriptBatch())
 		}
