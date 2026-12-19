@@ -3,7 +3,9 @@ package shell
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -179,5 +181,25 @@ func TestSessionExportedVarReachesExternalCommand(t *testing.T) {
 	}
 	if strings.TrimSpace(out) != "42" {
 		t.Fatalf("exported variable did not reach the child process: %q", out)
+	}
+}
+
+// Windows environment names are case-insensitive. After unsetting the
+// inherited uppercase PATHEXT, a lowercase assignment must still drive
+// command discovery rather than falling back to the daemon's stale value.
+func TestSessionLowercasePATHEXTDrivesDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	name := "wb-lower-pathext-probe"
+	want := filepath.Join(dir, name+".xyz")
+	if err := os.WriteFile(want, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSession()
+	defer s.Close()
+
+	script := fmt.Sprintf(`unset PATHEXT; pathext='.XYZ'; PATH='%s'; which %s`, dir, name)
+	out, exit, errs := s.Run(context.Background(), script, false)
+	if exit != 0 || strings.TrimSpace(out) != want {
+		t.Fatalf("exit=%d out=%q errs=%v want=%q", exit, out, errs, want)
 	}
 }
