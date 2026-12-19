@@ -202,9 +202,10 @@ func TestRunEnvelopeStoppedStates(t *testing.T) {
 		out, code, errs := RunEnvelope(context.Background(), []string{"near-limit", "later"}, func(_ context.Context, s string, _ bool) (string, int, []string) {
 			calls++
 			if s == "near-limit" {
-				// The raw output fits the old estimate, but JSON envelope fields
-				// push the final document over maxOutput.
-				return strings.Repeat("x", maxOutput-2), 0, nil
+				// The encoded result itself passes the per-item check (which
+				// leaves room for only the array delimiters), but the outer
+				// envelope metadata pushes the complete document over maxOutput.
+				return strings.Repeat("x", maxOutput-128), 0, nil
 			}
 			return "later", 0, nil
 		})
