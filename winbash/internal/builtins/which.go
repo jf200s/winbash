@@ -23,11 +23,14 @@ const defaultPathExt = ".COM;.EXE;.BAT;.CMD"
 // 刻意**不用** `exec.LookPath`:后者只认进程 PATH,而我们构造的搜索路径
 // (Git Bash 的 usr\bin + 真实 PATH)不写回环境。
 // (这个函数从 shell 包搬到这里:它是 ① 层 `which` 命令的核心,且与 shell 的会话状态无关。)
-func Which(cmd, searchPath string) (string, bool) {
+func Which(cmd, searchPath string, extOverride ...[]string) (string, bool) {
 	if cmd == "" {
 		return "", false
 	}
 	exts := pathExts()
+	if len(extOverride) != 0 {
+		exts = extOverride[0]
+	}
 
 	// 自带路径的写法:只查它本身,不去 PATH 里找(与 bash 的语义一致)。
 	if strings.ContainsAny(cmd, `/\`) {
@@ -79,11 +82,14 @@ func findExecutable(base string, exts []string) (string, bool) {
 //
 // 与 Which 的差别只有一处:不提前返回。自带路径的写法(含 / 或 \)仍只有一处 ——
 // 它不是"在 PATH 里搜",GNU which 对那种写法也只给一行。
-func WhichAll(cmd, searchPath string) []string {
+func WhichAll(cmd, searchPath string, extOverride ...[]string) []string {
 	if cmd == "" {
 		return nil
 	}
 	exts := pathExts()
+	if len(extOverride) != 0 {
+		exts = extOverride[0]
+	}
 	if strings.ContainsAny(cmd, `/\`) {
 		if p, ok := findExecutable(cmd, exts); ok {
 			return []string{p}
@@ -122,7 +128,15 @@ func isScript(p string) bool {
 
 // pathExts 返回可执行扩展名列表(小写、带点)。读不到 PATHEXT 就用默认值。
 func pathExts() []string {
-	raw := os.Getenv("PATHEXT")
+	return PathExts(os.Getenv("PATHEXT"))
+}
+
+// PathExts parses a PATHEXT value. It is exported so the shell router can use
+// the session's PATHEXT rather than the daemon process environment. A shell
+// assignment such as `PATHEXT=.XYZ command` must affect discovery and child
+// execution consistently; reading os.Getenv here would otherwise report a
+// different command than the one the session can run.
+func PathExts(raw string) []string {
 	if raw == "" {
 		raw = defaultPathExt
 	}
@@ -141,6 +155,22 @@ func pathExts() []string {
 		return strings.Split(strings.ToLower(defaultPathExt), ";")
 	}
 	return out
+}
+
+type pathExtKey struct{}
+
+// WithPathExt records the session PATHEXT for command discovery. An empty raw
+// value intentionally selects Windows' default extensions, matching
+// os/exec.LookPath's fallback rather than inheriting a stale daemon value.
+func WithPathExt(ctx context.Context, raw string) context.Context {
+	return context.WithValue(ctx, pathExtKey{}, PathExts(raw))
+}
+
+func pathExtsFromContext(ctx context.Context) []string {
+	if exts, ok := ctx.Value(pathExtKey{}).([]string); ok {
+		return exts
+	}
+	return pathExts()
 }
 
 // searchPathKey 是 searchPath 在 ctx 里的键。
@@ -226,6 +256,7 @@ func WhichCmd(ctx context.Context, cwd string, argv []string, out, errw io.Write
 	}
 
 	searchPath := SearchPathFrom(ctx)
+	exts := pathExtsFromContext(ctx)
 	code := errs.ExitOK
 
 	for _, name := range argv {
@@ -239,7 +270,7 @@ func WhichCmd(ctx context.Context, cwd string, argv []string, out, errw io.Write
 		// 自带路径的写法不受它影响:逐层搜索对「./x」这种写法没有意义,照旧走下面的
 		// 解析 + 存在性判断。
 		if layers && !strings.ContainsAny(name, `/\`) {
-			if reportLayers(out, errw, name, searchPath) {
+			if reportLayers(out, errw, name, searchPath, exts) {
 				continue
 			}
 			code = errs.ExitError
@@ -263,24 +294,24 @@ func WhichCmd(ctx context.Context, cwd string, argv []string, out, errw io.Write
 			if !filepath.IsAbs(target) {
 				target = filepath.Join(cwd, target)
 			}
-			if p, ok := Which(target, searchPath); ok {
+			if p, ok := Which(target, searchPath, exts); ok {
 				fmt.Fprintln(out, p)
 				continue
 			}
 		} else if layers {
 			// --layers:逐层报告,不打印"最终位置"也不报错 —— 它的产物是一份诊断,
 			// 不是"这个命令在哪"。退出码仍照 GNU 语义:一处都没命中就 1。
-			if reportLayers(out, errw, name, searchPath) {
+			if reportLayers(out, errw, name, searchPath, exts) {
 				continue
 			}
 		} else if all {
-			if hits := WhichAll(target, searchPath); len(hits) > 0 {
+			if hits := WhichAll(target, searchPath, exts); len(hits) > 0 {
 				for _, p := range hits {
 					fmt.Fprintln(out, p)
 				}
 				continue
 			}
-		} else if p, ok := Which(target, searchPath); ok {
+		} else if p, ok := Which(target, searchPath, exts); ok {
 			fmt.Fprintln(out, p)
 			continue
 		}
@@ -309,6 +340,7 @@ func CommandVCmd(ctx context.Context, _ string, argv []string, out, errw io.Writ
 	}
 	hc := interp.HandlerCtx(ctx)
 	searchPath := SearchPathFrom(ctx)
+	exts := pathExtsFromContext(ctx)
 	code := errs.ExitOK
 	for _, name := range argv {
 		if name == "" {
@@ -323,7 +355,7 @@ func CommandVCmd(ctx context.Context, _ string, argv []string, out, errw io.Writ
 			fmt.Fprintln(out, name)
 			continue
 		}
-		if p, ok := Which(name, searchPath); ok {
+		if p, ok := Which(name, searchPath, exts); ok {
 			fmt.Fprintln(out, p)
 			continue
 		}
@@ -344,7 +376,7 @@ func CommandVCmd(ctx context.Context, _ string, argv []string, out, errw io.Writ
 //
 // 为什么不并进默认输出:默认输出要与 GNU which 逐字一致(命中给一条、找不到报错),
 // 而这个开关回答的是另一个问题 ——「为什么没落到」。两者混在一起会让默认输出分叉。
-func reportLayers(out, errw io.Writer, name, searchPath string) bool {
+func reportLayers(out, errw io.Writer, name, searchPath string, exts []string) bool {
 	hit := false
 
 	if IsBuiltin(name) {
@@ -363,7 +395,6 @@ func reportLayers(out, errw io.Writer, name, searchPath string) bool {
 
 	// ③ 层:逐目录报。搜索顺序必须与 Which 一致(按 PATH 顺序),
 	// 否则这份诊断会和真正的落点打架 —— 那比不诊断更坏。
-	exts := pathExts()
 	var dirs []string
 	for _, d := range winpath.Split(searchPath) {
 		if d != "" {

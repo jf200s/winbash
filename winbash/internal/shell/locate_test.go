@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"winbash/internal/builtins"
 	"winbash/internal/errs"
 )
 
@@ -29,6 +30,19 @@ func TestLocateReturnsPathWithAbsForBareName(t *testing.T) {
 	}
 	if want := filepath.Join(dir, name+".exe"); abs != want {
 		t.Fatalf("abs=%q want %q", abs, want)
+	}
+}
+
+func TestLocateUsesSessionPATHEXT(t *testing.T) {
+	dir := t.TempDir()
+	name := "wb-locate-session-pathext"
+	want := filepath.Join(dir, name+".xyz")
+	if err := os.WriteFile(want, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lay, abs := locate(name, dir, builtins.PathExts(".XYZ"))
+	if lay != layerPath || abs != want {
+		t.Fatalf("lay=%v abs=%q want (layerPath, %q)", lay, abs, want)
 	}
 }
 

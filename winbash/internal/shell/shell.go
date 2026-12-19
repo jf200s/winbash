@@ -372,6 +372,16 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 	// 时,后一段发布新 PATH 不能改变本段已观察到的搜索路径。
 	path := s.syncSearchPath(hc.Env)
 	searchPath := path.search
+	// PATHEXT is a shell variable too. Keep discovery on the same snapshot as
+	// the child environment so `PATHEXT=.XYZ tool` cannot be reported as a miss
+	// (or a hit) based on the daemon's stale process environment.
+	pathextVar := hc.Env.Get("PATHEXT")
+	pathext := ""
+	if pathextVar.IsSet() {
+		pathext = pathextVar.String()
+	}
+	exts := builtins.PathExts(pathext)
+	ctx = builtins.WithPathExt(ctx, pathext)
 
 	// 把会话的搜索路径交给 ① 层(目前只有 `which` 需要它)。
 	// 走 ctx 而不是改 Builtin 的形状 —— Registry 里只有一种形状是它的价值所在。
@@ -388,7 +398,7 @@ func (s *Session) execHandler(ctx context.Context, args []string) error {
 
 	// locate 一次判定 + (裸名字)定位,(层, 绝对路径)一起带走 —— 判层与下面的
 	// runExternal 共享同一次 PATH 扫描,不再各扫一遍(见 locate 顶上的注释)。
-	lay, abs := locate(args[0], searchPath)
+	lay, abs := locate(args[0], searchPath, exts)
 	switch lay {
 	case layerBuiltin:
 		if code := builtins.Registry[args[0]](ctx, hc.Dir, args[1:], hc.Stdout, hc.Stderr); code != 0 {

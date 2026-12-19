@@ -37,7 +37,7 @@ const (
 // 重扫才能在会话中途安装新工具后立即可见,也不会把文件删除/替换后的旧绝对路径
 // 交给执行。自带路径的写法(含 / 或 \)基准是进程 cwd,最终判定以 runExternal
 // 按会话 cwd 重新解析的结果为准,这里的结论只用来排除 ①/②。
-func locate(cmd, searchPath string) (layer, string) {
+func locate(cmd, searchPath string, extOverride ...[]string) (layer, string) {
 	if _, ok := builtins.Registry[cmd]; ok {
 		return layerBuiltin, ""
 	}
@@ -45,13 +45,13 @@ func locate(cmd, searchPath string) (layer, string) {
 		return layerWinmgmt, ""
 	}
 	if strings.ContainsAny(cmd, `/\`) {
-		abs, ok := builtins.Which(cmd, searchPath)
+		abs, ok := builtins.Which(cmd, searchPath, extOverride...)
 		if ok {
 			return layerPath, abs
 		}
 		return layerMissing, ""
 	}
-	abs, ok := builtins.Which(cmd, searchPath)
+	abs, ok := builtins.Which(cmd, searchPath, extOverride...)
 	if !ok {
 		return layerMissing, ""
 	}
