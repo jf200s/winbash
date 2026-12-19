@@ -204,11 +204,12 @@ func importedDLLsFrom(r io.ReaderAt, size int64) []string {
 	magic := binary.LittleEndian.Uint16(magicBuf)
 	var needed = int64(0)
 	var importDirOff = 0
+	var dirCountOff = 0
 	switch magic {
 	case pe32Magic:
-		needed, importDirOff = 112, 104
+		needed, importDirOff, dirCountOff = 112, 104, 92
 	case pe32PlusMagic:
-		needed, importDirOff = 128, 120
+		needed, importDirOff, dirCountOff = 128, 120, 108
 	default:
 		return nil
 	}
@@ -219,8 +220,15 @@ func importedDLLsFrom(r io.ReaderAt, size int64) []string {
 	if !ok {
 		return nil
 	}
+	// DataDirectory[1] is only present when NumberOfRvaAndSizes >= 2.
+	// Refusing a truncated directory avoids interpreting arbitrary optional
+	// header bytes as an import RVA on malformed images.
+	if binary.LittleEndian.Uint32(opt[dirCountOff:]) < 2 {
+		return nil
+	}
 	importRVA := binary.LittleEndian.Uint32(opt[importDirOff:])
-	if importRVA == 0 {
+	importSize := binary.LittleEndian.Uint32(opt[importDirOff+4:])
+	if importRVA == 0 || importSize < 20 {
 		return nil
 	}
 
@@ -229,23 +237,34 @@ func importedDLLsFrom(r io.ReaderAt, size int64) []string {
 		return nil
 	}
 	type section struct {
-		va, size, rawPtr uint32
+		va, virtualSize, rawSize, rawPtr uint32
 	}
 	sections := make([]section, numSections)
 	for i := range sections {
 		sh := secBytes[i*sizeOfSection:]
 		sections[i] = section{
-			va:     binary.LittleEndian.Uint32(sh[12:]),
-			size:   binary.LittleEndian.Uint32(sh[16:]),
-			rawPtr: binary.LittleEndian.Uint32(sh[20:]),
+			va:          binary.LittleEndian.Uint32(sh[12:]),
+			virtualSize: binary.LittleEndian.Uint32(sh[8:]),
+			rawSize:     binary.LittleEndian.Uint32(sh[16:]),
+			rawPtr:      binary.LittleEndian.Uint32(sh[20:]),
 		}
 	}
 	rvaToOffset := func(rva uint32) (int64, bool) {
 		for _, s := range sections {
-			if s.size == 0 || uint64(rva) < uint64(s.va) || uint64(rva) >= uint64(s.va)+uint64(s.size) {
+			sectionSize := s.virtualSize
+			if s.rawSize > sectionSize {
+				sectionSize = s.rawSize
+			}
+			if sectionSize == 0 || uint64(rva) < uint64(s.va) || uint64(rva)-uint64(s.va) >= uint64(sectionSize) {
 				continue
 			}
-			off := int64(rva-s.va) + int64(s.rawPtr)
+			delta := uint64(rva) - uint64(s.va)
+			// The virtual tail has no bytes in the file. It may be addressable
+			// in memory, but it cannot contain an import descriptor or name.
+			if delta >= uint64(s.rawSize) {
+				continue
+			}
+			off := int64(delta) + int64(s.rawPtr)
 			if off >= 0 && off < size {
 				return off, true
 			}
@@ -260,6 +279,9 @@ func importedDLLsFrom(r io.ReaderAt, size int64) []string {
 	var out []string
 	var desc [20]byte
 	for i := 0; i < maxImports; i++ {
+		if uint64(i)*uint64(len(desc))+uint64(len(desc)) > uint64(importSize) {
+			break
+		}
 		dOff := impOff + int64(i*20)
 		if dOff < 0 || dOff > size-20 {
 			break
@@ -295,8 +317,15 @@ func importedDLLsFrom(r io.ReaderAt, size int64) []string {
 			// 读到文件尾的部分字节仍是有效候选，下面按实际读到的长度截取。
 		}
 		buf = buf[:got]
-		if z := bytes.IndexByte(buf, 0); z >= 0 {
-			buf = buf[:z]
+		z := bytes.IndexByte(buf, 0)
+		if z < 0 {
+			// An unterminated name is malformed. Do not return a truncated
+			// candidate that could accidentally match an MSYS runtime DLL.
+			break
+		}
+		buf = buf[:z]
+		if len(buf) == 0 {
+			break
 		}
 		out = append(out, string(buf))
 	}

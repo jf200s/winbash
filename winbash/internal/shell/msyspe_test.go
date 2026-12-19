@@ -27,6 +27,7 @@ func syntheticPE(dll string, tail int) []byte {
 	binary.LittleEndian.PutUint16(buf[coff+16:], optSize) // SizeOfOptionalHeader
 	opt := coff + 20
 	binary.LittleEndian.PutUint16(buf[opt:], 0x10b) // PE32
+	binary.LittleEndian.PutUint32(buf[opt+92:], 2)  // NumberOfRvaAndSizes
 	dd := opt + 96
 	binary.LittleEndian.PutUint32(buf[dd+8:], sectionVA)
 	binary.LittleEndian.PutUint32(buf[dd+12:], 40)
@@ -106,4 +107,38 @@ func TestSyntheticPENonPEFallback(t *testing.T) {
 	if !strings.Contains(string(syntheticPE("msys-2.0.dll", 0)), "msys-2.0.dll") {
 		t.Fatal("fixture lost DLL name")
 	}
+}
+
+func TestImportedDLLsRejectsMalformedImportDirectory(t *testing.T) {
+	t.Run("missing directory count", func(t *testing.T) {
+		data := syntheticPE("msys-2.0.dll", 0)
+		binary.LittleEndian.PutUint32(data[0x58+92:], 1)
+		if got := importedDLLs(data); got != nil {
+			t.Fatalf("imports=%q, want nil", got)
+		}
+	})
+	t.Run("zero directory size", func(t *testing.T) {
+		data := syntheticPE("msys-2.0.dll", 0)
+		binary.LittleEndian.PutUint32(data[0x58+96+12:], 0)
+		if got := importedDLLs(data); got != nil {
+			t.Fatalf("imports=%q, want nil", got)
+		}
+	})
+	t.Run("virtual tail has no file bytes", func(t *testing.T) {
+		data := syntheticPE("msys-2.0.dll", 0)
+		binary.LittleEndian.PutUint32(data[0x58+0xe0+8:], 0x400)
+		binary.LittleEndian.PutUint32(data[0x58+96+8:], 0x1300)
+		if got := importedDLLs(data); got != nil {
+			t.Fatalf("imports=%q, want nil", got)
+		}
+	})
+	t.Run("unterminated DLL name", func(t *testing.T) {
+		data := syntheticPE("msys-2.0.dll", 0)
+		for i := 0x200 + 0x28; i < len(data); i++ {
+			data[i] = 'x'
+		}
+		if got := importedDLLs(data); got != nil {
+			t.Fatalf("imports=%q, want nil", got)
+		}
+	})
 }
