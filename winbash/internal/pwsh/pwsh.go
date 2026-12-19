@@ -443,11 +443,32 @@ func (c *Conn) Dead() bool { return c.dead.Load() }
 func writeFrame(w io.Writer, body []byte) error {
 	var hdr [4]byte
 	binary.LittleEndian.PutUint32(hdr[:], uint32(len(body)))
-	if _, err := w.Write(hdr[:]); err != nil {
+	if err := writeFull(w, hdr[:]); err != nil {
 		return err
 	}
-	_, err := w.Write(body)
-	return err
+	return writeFull(w, body)
+}
+
+// writeFull honors io.Writer's short-write contract. Pipes normally complete
+// each write, but a wrapper or test writer may legally return n < len(p), nil;
+// dropping the remainder would desynchronize the next PowerShell frame.
+func writeFull(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if n < 0 || n > len(p) {
+			return fmt.Errorf("pwsh: invalid writer count %d for %d bytes", n, len(p))
+		}
+		if n > 0 {
+			p = p[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
 }
 
 func readFrame(r *bufio.Reader) ([]byte, error) {

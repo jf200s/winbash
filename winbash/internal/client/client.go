@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,7 @@ const (
 	dialTimeout      = 3 * time.Second
 	startupBudget    = 20 * time.Second
 	startupStderrMax = 4 << 10
+	maxEndpointBytes = 4 << 10
 	createNoWindow   = 0x08000000 // CREATE_NO_WINDOW
 )
 
@@ -977,14 +979,26 @@ func acquireStartLockExcept(endpoint, deadAddr string) (release func(), alreadyU
 // token 允许缺失(老 daemon 或外部工具写出来的文件),那时它会被当成空串,
 // daemon 侧会拒绝 —— 这是有意的:缺少凭据应该是"被拒",不是"放行"。
 func readEndpoint(endpoint string) (endpointInfo, error) {
-	b, err := os.ReadFile(endpoint)
+	f, err := os.Open(endpoint)
 	if err != nil {
 		return endpointInfo{}, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxEndpointBytes+1))
+	if err != nil {
+		return endpointInfo{}, err
+	}
+	if len(b) > maxEndpointBytes {
+		return endpointInfo{}, fmt.Errorf("client: 端口文件 %s 过大", endpoint)
 	}
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
 	info := endpointInfo{addr: strings.TrimSpace(lines[0])}
 	if info.addr == "" {
 		return endpointInfo{}, fmt.Errorf("client: 端口文件 %s 是空的", endpoint)
+	}
+	addr, err := netip.ParseAddrPort(info.addr)
+	if err != nil || !addr.Addr().IsLoopback() || addr.Port() == 0 {
+		return endpointInfo{}, fmt.Errorf("client: 端口文件 %s 含非本机地址 %q", endpoint, info.addr)
 	}
 	if len(lines) > 1 {
 		info.token = strings.TrimSpace(lines[1])

@@ -235,6 +235,21 @@ func TestDiscoveryCommandsRejectExtraArguments(t *testing.T) {
 	}
 }
 
+func TestDiscoveryCommandsPropagateOutputWriteFailures(t *testing.T) {
+	for _, args := range [][]string{
+		{"--version"},
+		{"--help"},
+		{"--capabilities"},
+		{"--capabilities", "--json"},
+	} {
+		var stderr bytes.Buffer
+		stdout := &captureFailWriter{short: true}
+		if code := run(args, stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "输出") {
+			t.Errorf("%v: exit=%d stderr=%q", args, code, stderr.String())
+		}
+	}
+}
+
 // --fresh 只对「执行脚本」这条路有意义。和 --serve/--stop/--status 一起给时
 // ★ --serve / --stop / --status 三者互斥,任意两个同用都是用法错误。
 //

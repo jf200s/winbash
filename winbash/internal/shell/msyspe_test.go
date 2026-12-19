@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ func syntheticPE(dll string, tail int) []byte {
 	binary.LittleEndian.PutUint16(buf[coff+16:], optSize) // SizeOfOptionalHeader
 	opt := coff + 20
 	binary.LittleEndian.PutUint16(buf[opt:], 0x10b) // PE32
+	binary.LittleEndian.PutUint32(buf[opt+92:], 2)  // NumberOfRvaAndSizes
 	dd := opt + 96
 	binary.LittleEndian.PutUint32(buf[dd+8:], sectionVA)
 	binary.LittleEndian.PutUint32(buf[dd+12:], 40)
@@ -42,6 +44,36 @@ func syntheticPE(dll string, tail int) []byte {
 type countingReaderAt struct {
 	r    *bytes.Reader
 	read int
+}
+
+type cacheFileInfo struct {
+	name string
+	size int64
+	mod  time.Time
+}
+
+func (f cacheFileInfo) Name() string       { return f.name }
+func (f cacheFileInfo) Size() int64        { return f.size }
+func (f cacheFileInfo) Mode() os.FileMode  { return 0o700 }
+func (f cacheFileInfo) ModTime() time.Time { return f.mod }
+func (f cacheFileInfo) IsDir() bool        { return false }
+func (f cacheFileInfo) Sys() any           { return nil }
+
+func TestMSYSBinaryCacheIsBounded(t *testing.T) {
+	c := newMSYSBinaryCache()
+	mod := time.Now()
+	for i := 0; i < maxMSYSBinaryCacheEntries+1; i++ {
+		path := filepath.Join("cache", strconv.Itoa(i))
+		c.store(path, cacheFileInfo{name: path, mod: mod}, i%2 == 0)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if got := len(c.entries); got != maxMSYSBinaryCacheEntries {
+		t.Fatalf("cache entries=%d want %d", got, maxMSYSBinaryCacheEntries)
+	}
+	if _, ok := c.entries[filepath.Join("cache", "0")]; ok {
+		t.Fatal("least-recently-used cache entry was not evicted")
+	}
 }
 
 func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
@@ -106,4 +138,38 @@ func TestSyntheticPENonPEFallback(t *testing.T) {
 	if !strings.Contains(string(syntheticPE("msys-2.0.dll", 0)), "msys-2.0.dll") {
 		t.Fatal("fixture lost DLL name")
 	}
+}
+
+func TestImportedDLLsRejectsMalformedImportDirectory(t *testing.T) {
+	t.Run("missing directory count", func(t *testing.T) {
+		data := syntheticPE("msys-2.0.dll", 0)
+		binary.LittleEndian.PutUint32(data[0x58+92:], 1)
+		if got := importedDLLs(data); got != nil {
+			t.Fatalf("imports=%q, want nil", got)
+		}
+	})
+	t.Run("zero directory size", func(t *testing.T) {
+		data := syntheticPE("msys-2.0.dll", 0)
+		binary.LittleEndian.PutUint32(data[0x58+96+12:], 0)
+		if got := importedDLLs(data); got != nil {
+			t.Fatalf("imports=%q, want nil", got)
+		}
+	})
+	t.Run("virtual tail has no file bytes", func(t *testing.T) {
+		data := syntheticPE("msys-2.0.dll", 0)
+		binary.LittleEndian.PutUint32(data[0x58+0xe0+8:], 0x400)
+		binary.LittleEndian.PutUint32(data[0x58+96+8:], 0x1300)
+		if got := importedDLLs(data); got != nil {
+			t.Fatalf("imports=%q, want nil", got)
+		}
+	})
+	t.Run("unterminated DLL name", func(t *testing.T) {
+		data := syntheticPE("msys-2.0.dll", 0)
+		for i := 0x200 + 0x28; i < len(data); i++ {
+			data[i] = 'x'
+		}
+		if got := importedDLLs(data); got != nil {
+			t.Fatalf("imports=%q, want nil", got)
+		}
+	})
 }

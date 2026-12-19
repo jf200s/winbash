@@ -256,6 +256,60 @@ func TestWireFrameIsLittleEndianLengthPlusBody(t *testing.T) {
 	}
 }
 
+type shortFrameWriter struct {
+	buf  bytes.Buffer
+	step int
+}
+
+func (w *shortFrameWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.step > 0 && len(p) > w.step {
+		p = p[:w.step]
+	}
+	return w.buf.Write(p)
+}
+
+func TestWriteFrameCompletesShortSuccessfulWrites(t *testing.T) {
+	for _, step := range []int{1, 3} {
+		w := &shortFrameWriter{step: step}
+		if err := writeFrame(w, []byte("hello")); err != nil {
+			t.Fatalf("step=%d: %v", step, err)
+		}
+		got := w.buf.Bytes()
+		if len(got) != 9 || !bytes.Equal(got[4:], []byte("hello")) {
+			t.Fatalf("step=%d: frame=%q", step, got)
+		}
+	}
+}
+
+type zeroFrameWriter struct{}
+
+func (zeroFrameWriter) Write([]byte) (int, error) { return 0, nil }
+
+func TestWriteFrameRejectsZeroProgress(t *testing.T) {
+	if err := writeFrame(zeroFrameWriter{}, []byte("x")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("want io.ErrShortWrite, got %v", err)
+	}
+}
+
+type frameErrorWriter struct{ err error }
+
+func (w frameErrorWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return 1, w.err
+}
+
+func TestWriteFramePreservesWriteError(t *testing.T) {
+	sentinel := errors.New("boom")
+	if err := writeFrame(frameErrorWriter{err: sentinel}, []byte("abc")); !errors.Is(err, sentinel) {
+		t.Fatalf("want sentinel write error, got %v", err)
+	}
+}
+
 // 0 长度或超上限的帧长说明对端已经失步(脚本往主机流写了东西),必须报错 ——
 // 绝不能把垃圾字节当 JSON 解析。长度虚报(要 10 字节只来 3 字节)同理,
 // 且按 io.ReadFull 的语义应得到 ErrUnexpectedEOF。

@@ -385,6 +385,84 @@ func TestScoopWingetUsrBins(t *testing.T) {
 	}
 }
 
+func TestScoopWingetUsrBinsHonorsScoopRoots(t *testing.T) {
+	user := t.TempDir()
+	global := t.TempDir()
+	local := t.TempDir()
+	env := map[string]string{
+		"SCOOP":        user,
+		"SCOOP_GLOBAL": global,
+		"USERPROFILE":  filepath.Join(t.TempDir(), "ignored-profile"),
+		"LOCALAPPDATA": local,
+	}
+	getenv := func(k string) string { return env[k] }
+
+	got := scoopWingetUsrBins(getenv)
+	want := []string{
+		filepath.Join(user, `apps`, `git`, `current`, `usr`, `bin`),
+		filepath.Join(global, `apps`, `git`, `current`, `usr`, `bin`),
+		filepath.Join(local, `Programs`, `Git`, `usr`, `bin`),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("数量不对:got=%q want=%q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 条不对:got=%q want=%q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestProbeRegistryInstallPath(t *testing.T) {
+	t.Run("continues-after-wrong-type", func(t *testing.T) {
+		var views []uint32
+		typ, got := probeRegistryInstallPath(func(view uint32) (uint32, string) {
+			views = append(views, view)
+			switch view {
+			case rrfSubKeyWOW6432:
+				return regSZ, `C:\Git`
+			case rrfSubKeyWOW6464:
+				return 0, ""
+			default:
+				return regExpandSZ, ""
+			}
+		})
+		if typ != regSZ || got != `C:\Git` {
+			t.Fatalf("typ=%d value=%q", typ, got)
+		}
+		wantViews := []uint32{0, rrfSubKeyWOW6464, rrfSubKeyWOW6432}
+		if len(views) != len(wantViews) {
+			t.Fatalf("views=%v want=%v", views, wantViews)
+		}
+		for i := range wantViews {
+			if views[i] != wantViews[i] {
+				t.Fatalf("views=%v want=%v", views, wantViews)
+			}
+		}
+	})
+	t.Run("keeps-last-type-without-reg-sz", func(t *testing.T) {
+		typ, got := probeRegistryInstallPath(func(view uint32) (uint32, string) {
+			if view == 0 {
+				return regExpandSZ, ""
+			}
+			return 0, ""
+		})
+		if typ != regExpandSZ || got != "" {
+			t.Fatalf("typ=%d value=%q", typ, got)
+		}
+	})
+	t.Run("empty-value-is-not-accepted", func(t *testing.T) {
+		calls := 0
+		typ, got := probeRegistryInstallPath(func(uint32) (uint32, string) {
+			calls++
+			return regSZ, ""
+		})
+		if typ != regSZ || got != "" || calls != 3 {
+			t.Fatalf("typ=%d value=%q calls=%d", typ, got, calls)
+		}
+	})
+}
+
 func TestParseExecPathOutput(t *testing.T) {
 	if got := parseExecPathOutput("\r\nC:/Program Files/Git/ucrt64/libexec/git-core\r\n"); len(got) != 1 || got[0] != "C:/Program Files/Git/ucrt64/libexec/git-core" {
 		t.Fatalf("应取第一行非空:got=%q", got)

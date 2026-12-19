@@ -29,6 +29,35 @@ func TestWhichReportsMissForAbsentCommand(t *testing.T) {
 	}
 }
 
+func TestWhichCmdUsesSessionPATHEXT(t *testing.T) {
+	dir := t.TempDir()
+	name := "probe-session-pathext"
+	want := filepath.Join(dir, name+".xyz")
+	if err := os.WriteFile(want, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithPathExt(WithSearchPath(context.Background(), dir), ".XYZ")
+	var out, errw bytes.Buffer
+	if code := WhichCmd(ctx, "", []string{name}, &out, &errw); code != errs.ExitOK {
+		t.Fatalf("exit=%d stderr=%q", code, errw.String())
+	}
+	if strings.TrimSpace(out.String()) != want {
+		t.Fatalf("got %q want %q", strings.TrimSpace(out.String()), want)
+	}
+}
+
+func TestWhichUsesExplicitPATHEXTOverride(t *testing.T) {
+	dir := t.TempDir()
+	name := "probe-explicit-pathext"
+	want := filepath.Join(dir, name+".xyz")
+	if err := os.WriteFile(want, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := Which(name, dir, PathExts(".XYZ")); !ok || got != want {
+		t.Fatalf("got %q ok=%v want %q", got, ok, want)
+	}
+}
+
 // 搜索路径的顺序必须被尊重:同名工具取先出现的那个(PATH 顺序即优先级)。
 // ③ 层能避开 Windows 的 sort/find,靠的正是这一条 —— usr\bin 前置就有意义了。
 func TestWhichRespectsPathOrder(t *testing.T) {

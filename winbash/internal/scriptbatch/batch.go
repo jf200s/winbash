@@ -16,6 +16,11 @@ const (
 	maxItems = 256
 	// ipc.Response.Out 还会走一次 base64，为 64 MiB 传输帧留足余量。
 	maxOutput = 8 << 20
+	// Upper bound for the envelope fields surrounding the results array
+	// (including a duplicated first_exit and failed_index). Below this margin
+	// the per-item accounting is sufficient; the final/stop checks still
+	// marshal and enforce the exact total.
+	envelopeMetadataSlack = 512
 )
 
 // Parse 检查整个外层数组；只验证传输格式，不提前解释单条脚本的语义。
@@ -181,6 +186,9 @@ func RunEnvelope(ctx context.Context, scripts []string, run func(context.Context
 		if err != nil {
 			return "", 1, []string{"--batch: 结果封套编码失败: " + err.Error()}
 		}
+		if len(b) > maxOutput {
+			return "", 1, []string{fmt.Sprintf("--batch: 结果封套超过 8 MiB (%d 字节)", len(b))}
+		}
 		return string(b), 1, []string{"--batch: " + detail}
 	}
 
@@ -228,11 +236,27 @@ func RunEnvelope(ctx context.Context, scripts []string, run func(context.Context
 			used++
 		}
 		used += len(b)
+		oldFirstExit, oldFailedIndex := env.FirstExit, env.FailedIndex
 		env.Results = append(env.Results, item)
 		if env.FirstExit == 0 && code != 0 {
 			env.FirstExit = code
 			idx := i
 			env.FailedIndex = &idx
+		}
+		// The per-item estimate above intentionally avoids a large marshal on
+		// every iteration, but JSON escaping and envelope metadata add bytes.
+		// Only check the exact envelope near the limit; otherwise a large
+		// near-limit batch would re-marshal every prior result for each item.
+		if used > maxOutput-envelopeMetadataSlack {
+			if encoded, marshalErr := json.Marshal(env); marshalErr != nil {
+				env.Results = env.Results[:len(env.Results)-1]
+				env.FirstExit, env.FailedIndex = oldFirstExit, oldFailedIndex
+				return stop(ReasonResultMissing, fmt.Sprintf("第 %d 条结果编码失败: %v；该条可能已执行但结果缺失，后续条未执行", i+1, marshalErr), i, true)
+			} else if len(encoded) > maxOutput {
+				env.Results = env.Results[:len(env.Results)-1]
+				env.FirstExit, env.FailedIndex = oldFirstExit, oldFailedIndex
+				return stop(ReasonResultOverflow, overflowDetail, i, true)
+			}
 		}
 	}
 
@@ -241,6 +265,9 @@ func RunEnvelope(ctx context.Context, scripts []string, run func(context.Context
 	b, err := json.Marshal(env)
 	if err != nil {
 		return "", 1, []string{"--batch: 结果封套编码失败: " + err.Error()}
+	}
+	if len(b) > maxOutput {
+		return "", 1, []string{fmt.Sprintf("--batch: 结果封套超过 8 MiB (%d 字节)", len(b))}
 	}
 	return string(b), env.FirstExit, nil
 }

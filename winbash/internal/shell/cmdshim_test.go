@@ -213,6 +213,17 @@ func TestResolveShimRejectsUnknownShapes(t *testing.T) {
 	}
 }
 
+func TestResolveNodeShimRejectsOversizedFile(t *testing.T) {
+	dir := t.TempDir()
+	shim := filepath.Join(dir, "oversized.cmd")
+	if err := os.WriteFile(shim, make([]byte, maxShimBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if call, ok := resolveNodeShim(shim, dir); ok {
+		t.Fatalf("oversized shim must be rejected, got %+v", call)
+	}
+}
+
 // 两个候选指向**不同**的脚本:说明它到运行时才决定跑哪个。
 // 替它做主就会跑错东西,所以必须拒绝。
 func TestResolveShimRejectsAmbiguousScriptCandidates(t *testing.T) {

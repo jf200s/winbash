@@ -197,6 +197,29 @@ func TestRunEnvelopeStoppedStates(t *testing.T) {
 		}
 	})
 
+	t.Run("envelope-metadata-overflow-keeps-prior-results", func(t *testing.T) {
+		calls := 0
+		out, code, errs := RunEnvelope(context.Background(), []string{"near-limit", "later"}, func(_ context.Context, s string, _ bool) (string, int, []string) {
+			calls++
+			if s == "near-limit" {
+				// The encoded result itself passes the per-item check (which
+				// leaves room for only the array delimiters), but the outer
+				// envelope metadata pushes the complete document over maxOutput.
+				return strings.Repeat("x", maxOutput-128), 0, nil
+			}
+			return "later", 0, nil
+		})
+		var env Envelope
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 || code != 1 || len(errs) != 1 || env.Reason != ReasonResultOverflow ||
+			env.CompletedCount != 0 || env.StoppedAt == nil || *env.StoppedAt != 0 ||
+			!env.ExecutionUncertain || len(env.Results) != 0 {
+			t.Fatalf("env=%+v code=%d errs=%v calls=%d", env, code, errs, calls)
+		}
+	})
+
 	t.Run("legacy-array-run-unchanged", func(t *testing.T) {
 		out, code, errs := Run(context.Background(), []string{"x"}, func(context.Context, string, bool) (string, int, []string) {
 			return "ok", 0, nil
