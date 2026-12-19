@@ -444,6 +444,7 @@ BRE 这一条是修过的:**早先默认按整串字面匹配**,于是这几个�
 - 超时、取消或编码后的结果超过 8 MiB 时不再启动剩余项。批次不是事务，已发生的副作用不会回滚。遇到传输、写出或结果超限错误，可能拿不到完整结果；请检查进程退出码及 stderr，不要自动重放。旧 daemon 不认识新操作时先执行 `winbash --stop`。
 - **可选版本化封套（`--batch-envelope`）**：与 `--batch` 同用，stdout 改为单个 JSON 对象，旧 `--batch` 数组输出保持字节兼容。字段：`version`（当前 1）、`total_count`、`results`（只含已拿到完整结果的记录，格式同旧数组项）、`completed_count`（`== len(results)`）、`stopped_at`（0 基停止下标，全部完成为 `null`）、`reason`（`completed` / `cancelled` / `result_overflow` / `result_missing`）、`detail`、`execution_uncertain`、`first_exit`（`results` 中首个非零退出码，无则 0）、`failed_index`（`results` 中首个非零项下标，无则 `null`）。
   - `execution_uncertain=true` 表示 `stopped_at` 指向的脚本**已经启动但结果缺失**（取消/超限/编码失败），副作用可能已发生；`false` 表示该脚本尚未启动，且 `stopped_at` 之后的所有下标确定**未执行**。完整完成时 `stopped_at=null`、`execution_uncertain=false`。
+  - 封套预算会预留外层元数据余量，结果接近 8 MiB 时可能提前停止以保住已完成 `results`。极端情况下仅省略 `detail` 以保持 JSON 可解析，不改写 `reason`/`stopped_at`/`execution_uncertain`/`results`；原始诊断仍在 stderr。
   - 非零退出但整批仍执行完时 `reason=completed`、`first_exit`/`failed_index` 给出第一处非零；CLI 退出码沿用首个非零（提前停止时为 1）。协议上是显式 `op=script-batch-envelope`，旧 daemon 会明确拒绝而不会伪装成旧数组。
 - 在 Windows 上从本目录运行 `py bench-batch.py .\winbash.exe`，用独立热 daemon 对比 100 次直接调用与一批 100 条，报告 5 轮中位数。此处量的是每条脚本的端到端成本，不是纯 TCP 延迟。
 
