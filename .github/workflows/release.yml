@@ -1,0 +1,111 @@
+# Maintainer-controlled release workflow. Pushing a v* tag is the explicit release action.
+# amd64 runs the Git Bash smoke; arm64 is cross-compiled on windows-latest here and its
+# native runtime validation is tracked by windows-acceptance.yml.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: winbash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: winbash/go.mod
+          cache-dependency-path: winbash/go.sum
+      - name: Verify source and tests
+        run: |
+          go vet ./...
+          go test ./... -count=1
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goarch: amd64
+            artifact: winbash-windows-amd64
+          - goarch: arm64
+            artifact: winbash-windows-arm64
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: winbash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: winbash/go.mod
+          cache-dependency-path: winbash/go.sum
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.16'
+      - name: Build reproducible Windows binary
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          GITHUB_SHA: ${{ github.sha }}
+          WINBASH_GOARCH: ${{ matrix.goarch }}
+          WINBASH_ARTIFACT_STEM: ${{ matrix.artifact }}-${{ github.ref_name }}
+        run: |
+          GOOS=windows GOARCH="$GOARCH" go build -trimpath -buildvcs=true -o winbash.exe ./cmd/winbash
+          if [ "$GOARCH" = amd64 ]; then
+            timeout 5m bash ./smoke-gitbash.sh
+          else
+            echo "arm64 binary is compile-only here; native ARM64 acceptance is tracked by windows-acceptance.yml"
+          fi
+          go list -m -json all > SBOM-go-modules.json
+          python ../.github/scripts/package-windows.py
+          first="$(cat "$RUNNER_TEMP"/winbash-package/*.zip.sha256)"
+          rm -rf "$RUNNER_TEMP/winbash-package"
+          python ../.github/scripts/package-windows.py
+          second="$(cat "$RUNNER_TEMP"/winbash-package/*.zip.sha256)"
+          test "$first" = "$second"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/winbash-package/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4
+        with:
+          path: release-assets
+      - name: Create GitHub Release from explicit tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mapfile -t assets < <(find release-assets -type f \( -name '*.zip' -o -name '*.zip.sha256' \) | sort)
+          if [ "${#assets[@]}" -eq 0 ]; then echo "no release assets" >&2; exit 1; fi
+          printf '%s\n' "${assets[@]}"
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+            --verify-tag --generate-notes --title "$GITHUB_REF_NAME"

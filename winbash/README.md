@@ -33,6 +33,7 @@ go build -o winbash.exe ./cmd/winbash
 - daemon 空闲 30 分钟后自行退出,不留僵尸进程;也可以显式管理:
 
 ```powershell
+ .\winbash.exe --status-json # schema=1 机器可解析状态（不拉起 daemon）
 .\winbash.exe --status    # pid / cwd / 地址 / 引擎状态 + sessions=N running=M 与各具名会话的明细
 .\winbash.exe --stop      # 停掉 daemon(不会为了停掉它而先把它拉起来)
 ```
@@ -55,7 +56,7 @@ go build -o winbash.exe ./cmd/winbash
 |---|---|
 | `--version` | 打印 `winbash version=<版本> protocol=<协议版本>` 并退出 0。纯本地信息命令，不连接/启动 daemon、不执行用户命令、不泄露 token，也不能与其他参数或位置参数同用 |
 | `--help` / `-h` | 在 stdout 打印简短用法并退出 0（本地操作，不启动 daemon）；完整说明见本文件 |
-| `--capabilities` | 打印本地能力清单：版本、协议版本、平台、稳定排序的 `features` 与 `output_modes`。配 `--json`（或 `-j`）输出 schema=1 的 JSON 对象；纯本地、无副作用，只允许搭配 `--json`，不能与管理动作、脚本或其他参数同用 |
+| `--capabilities` | 打印本地能力清单：版本、协议版本、平台、稳定排序的 `features` 与 `output_modes`。配 `--json`（或 `-j`）输出 schema=2 的 JSON 对象，包含 `dependencies` 与 `native_validation`；纯本地、无副作用，只允许搭配 `--json`，不能与管理动作、脚本或其他参数同用 |
 | `--batch` | 从 stdin 读 UTF-8 JSON 脚本数组；一批只用一个 CLI 进程、一次请求，按输入顺序返回结果数组。见「批量脚本」 |
 | `--batch-envelope` | 仅与 `--batch` 同用：stdout 改为 schema=1 的**版本化结果封套**（`version` / `results` / `completed_count` / `stopped_at` / `reason` / `execution_uncertain` / `first_exit` / `failed_index`），在取消或结果超限时保留已完成进度并区分「结果缺失」与「未执行」。不带该旗标时旧数组输出字节不变。见「批量脚本」 |
 | `--batch-compress` | 与 `--batch --batch-envelope` 同用；只压缩 daemon↔client 传输，stdout 仍输出原 JSON，压缩无收益时保持未压缩。 |
@@ -63,7 +64,7 @@ go build -o winbash.exe ./cmd/winbash
 | `--json` / `-j` | 输出类型化 JSON 数组。与 `--detach` 同用时,父进程 stdout 改为单个状态对象(`pid` / `log` / `wait`,等待时另带 `exit`),子进程的实际输出仍进日志。**是整次调用的开关,写在 `-c` 之前**。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,`--status` 的输出也不是 JSON |
 | `--serve` | 前台运行 daemon |
 | `--prewarm-pwsh` | 仅与 `--serve` 同用。后台提前启动一个 PowerShell 7 进程，占用相应内存，不阻塞监听。默认及自动拉起时不预热。见下文 |
-| `--stop` / `--status` | 停掉 / 查看 daemon(都不会把它拉起来)。两者都有 **5 s 上限**(`client.manageTimeout`),但那是**最后的保险**,不是常态:并发化之后它们**不再排队** —— op 分派在会话队列**之前**(见 `daemon.handleConn`),所以 daemon 正被一条长命令占着时它们仍会**立刻**返回真状态。5 s 只在 daemon 卡在关停这类极端情况下才兑现(端到端测试 `TestManageCommandsDoNotQueueBehindLongCommand` 钉着「忙时立刻返回」)。**`--stop` 的执行语义**:先把监听关掉、端口文件删掉(client 收到 OK 时 daemon 已经"消失"),再给正在跑的命令 **5 s 宽限**(`daemon.stopGrace`)让它收尾,到点仍在跑的会被取消 |
+| `--stop` / `--status` / `--status-json` | 停掉 / 查看 daemon(都不会把它拉起来)。三者都有 **5 s 上限**(`client.manageTimeout`),但那是**最后的保险**,不是常态:并发化之后它们**不再排队** —— op 分派在会话队列**之前**(见 `daemon.handleConn`),所以 daemon 正被一条长命令占着时它们仍会**立刻**返回真状态。5 s 只在 daemon 卡在关停这类极端情况下才兑现(端到端测试 `TestManageCommandsDoNotQueueBehindLongCommand` 钉着「忙时立刻返回」)。**`--stop` 的执行语义**:先把监听关掉、端口文件删掉(client 收到 OK 时 daemon 已经"消失"),再给正在跑的命令 **5 s 宽限**(`daemon.stopGrace`)让它收尾,到点仍在跑的会被取消 |
 | `--endpoint` | 端口文件路径,默认 `%TEMP%\winbash-<用户名>.port`(按用户名区分,同机多用户不互踩)。文件里是**两行**:地址 + 随机 token |
 | `--idle` | 空闲多久后 daemon 退出,默认 `30m`(`0` = 永不；负数用法错误 `exit 2`) |
 | `--timeout` | 单次请求超时,默认 `300s`（`0` = 不设限；负数用法错误 `exit 2`）。客户端从编码请求开始计时；daemon 从收齐请求帧开始计时，会话初始化、排队和执行共用一份预算，出队已超时的脚本不会启动。两端计时差包括编码和传输时间，客户端超时本身不保证脚本未执行。自动启动 daemon 的等待另计；嵌套执行也受超时约束。 |
@@ -83,22 +84,31 @@ AI 或脚本需要探测本机 winbash 时，优先用这三个纯本地命令�
 .\winbash.exe --version                 # winbash version=devel protocol=6
 .\winbash.exe --help                    # 简短用法，stdout，exit 0
 .\winbash.exe --capabilities            # 行式 key=value
-.\winbash.exe --capabilities --json     # 单个 JSON 对象，schema=1
+.\winbash.exe --capabilities --json     # 单个 JSON 对象，schema=2
 ```
 
-`--capabilities --json` 输出结构（稳定键顺序）：
+`--status-json` 输出 schema=1 的 daemon 状态 JSON（`schema` / `protocol` / `pid` / `cwd` / `addr` / `engine` / `prewarm_pid` / `sessions` / `running` / `dependencies` / `native_validation`）；daemon 直接构造结构化快照，不把人类文本反解析为 JSON。
+
+`--capabilities --json` 输出结构（稳定键顺序，schema=2）：
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "program": "winbash",
   "version": "devel",
   "protocol": 6,
   "platform": "windows/amd64",
   "features": ["args", "batch", "capabilities", "..."],
-  "output_modes": ["batch", "json", "json-batch", "text"]
+  "output_modes": ["batch", "json", "json-batch", "text"],
+  "dependencies": [
+    {"name": "Git for Windows", "required_for": "Unix command layer", "status": "available", "path": "C:\\Program Files\\Git\\usr\\bin"},
+    {"name": "PowerShell 7", "required_for": "resident Windows management layer", "status": "missing", "detail": "pwsh.exe not found in PATH or standard install locations"}
+  ],
+  "native_validation": {"acceptance": "not_run", "note": "cross-compilation is not runtime proof"}
 }
 ```
+
+- `dependencies[].status` 取值 `available` / `missing`；`path` 仅在 `available` 时给出，`detail` 仅在 `missing` 时给出原因。
 
 - 这些命令不启动或连接 daemon、不创建/读取端点文件、不执行用户命令；输出不含 daemon token。
 - `feature` 与 `output_modes` 列表去重并字典序稳定排序；新能力只增列，不删除或改名既有条目。
@@ -113,7 +123,7 @@ AI 或脚本需要探测本机 winbash 时，优先用这三个纯本地命令�
 
 | 场景 | 契约 | 副作用 / 失败语义 |
 |---|---|---|
-| `--serve` / `--stop` / `--status` | 三者互斥，只能给一个；不能与 `-c`/`--script`、位置参数、`--json`、`--fresh`、`--session`、`--strict-cwd`、`--detach`/`--wait`、`--json-batch`、`--batch` 等脚本/JSON 参数同用（`exit 2`） | `--stop`/`--status` 不自动拉起 daemon；`--stop` 先关监听并删端点，再给运行中命令最多 5 s 宽限；管理操作不受协议版本检查阻挡 |
+| `--serve` / `--stop` / `--status` / `--status-json` | 四者互斥，只能给一个；不能与 `-c`/`--script`、位置参数、`--json`、`--fresh`、`--session`、`--strict-cwd`、`--detach`/`--wait`、`--json-batch`、`--batch` 等脚本/JSON 参数同用（`exit 2`） | `--stop`/`--status` 不自动拉起 daemon；`--stop` 先关监听并删端点，再给运行中命令最多 5 s 宽限；管理操作不受协议版本检查阻挡 |
 | `--` | 终止 flag 解析；其后以 `-` 开头的词都是位置参数。有 `-c`/`--script` 时按 `$0/$1…` 原样绑定（含 `-dash`、`--json`）；没有 `-c`/`--script` 时位置参数拼成脚本文本 | `--detach` 子进程命令行同样在位置参数前补 `--`，避免二次被当 flag |
 | 空脚本 `-c ''` / `--script ''` | 显式给了脚本旗标但文本为空（或仅空白）→ `exit 2`；不会再拿位置参数顶替第二份脚本 | 不执行任何命令，无副作用 |
 | `--fresh=false` / `--no-state=false` | 布尔否定按实际值 false 处理：不启用一次性会话，仍复用默认/显式 `--session`；只有值为 true 才触发一次性会话及与显式 `--session` 的冲突（`exit 2`） | 环境变量 `WINBASH_SESSION_NAME` 只是 `--session` 默认值，不与 `--fresh` 冲突 |

@@ -26,19 +26,22 @@ def go(*args):
 
 
 def package():
-    info = json.loads(go("version", "-m", "-json", "winbash.exe"))
+    binary = Path(os.environ.get("WINBASH_BINARY", "winbash.exe"))
+    goarch = os.environ.get("WINBASH_GOARCH", "amd64")
+    artifact_stem = os.environ.get("WINBASH_ARTIFACT_STEM")
+    info = json.loads(go("version", "-m", "-json", str(binary)))
     settings = {entry["Key"]: entry["Value"] for entry in info["Settings"]}
     revision = os.environ["GITHUB_SHA"]
     if (info["Path"] != "winbash/cmd/winbash"
             or settings.get("GOOS") != "windows"
-            or settings.get("GOARCH") != "amd64"
+            or settings.get("GOARCH") != goarch
             or settings.get("vcs.revision") != revision
             or settings.get("vcs.modified") != "false"):
         raise SystemExit("winbash.exe 的目标平台、提交或干净工作树检查失败")
 
     # 依赖从实际链接的模块取，go list 会返回本地补丁版 mvdan/sh 的目录。
     files = {
-        "winbash.exe": Path("winbash.exe"),
+        "winbash.exe": binary,
         "README.md": Path("README.md"),
         "已知差异与限制.md": Path("已知差异与限制.md"),
         "LICENSE": Path("../LICENSE"),
@@ -51,12 +54,17 @@ def package():
             raise SystemExit(f"找不到依赖目录: {name}")
         files[f"licenses/{name}/LICENSE"] = Path(directory) / "LICENSE"
 
+    sbom = Path("SBOM-go-modules.json")
+    if sbom.is_file():
+        files["SBOM-go-modules.json"] = sbom
     payloads = {name: source.read_bytes() for name, source in files.items()}
-    payloads["VERSION.txt"] = f"{revision}\n{info['GoVersion']}\nwindows/amd64\n".encode("utf-8")
+    payloads["VERSION.txt"] = f"{revision}\n{info['GoVersion']}\nwindows/{goarch}\n".encode("utf-8")
+    if sbom.is_file() and "SBOM-go-modules.json" not in payloads:
+        raise SystemExit("SBOM-go-modules.json 未加入打包内容")
 
     out = Path(os.environ["RUNNER_TEMP"]) / "winbash-package"
     out.mkdir()  # 不复用旧目录，避免上传另一次构建的残留。
-    archive = out / f"winbash-windows-amd64-{revision[:12]}.zip"
+    archive = out / ((artifact_stem or f"winbash-windows-{goarch}-{revision[:12]}") + ".zip")
     names = sorted(payloads)
     with ZipFile(archive, "x", ZIP_DEFLATED) as package_zip:
         for name in names:

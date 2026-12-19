@@ -583,21 +583,35 @@ func (t *tailBuffer) hint() string {
 // C:\Users\<用户>\Applications\PowerShell-7\(非标准位置),spec 第 1 节记过这件事:
 // 「找不到解释器」是 Windows 上最典型的翻车形态,所以这里多找几处再放弃。
 func findPwsh() string {
-	if p, err := exec.LookPath("pwsh.exe"); err == nil {
+	if p, ok := FindPwsh(); ok {
 		return p
 	}
-	candidates := []string{
-		filepath.Join(os.Getenv("ProgramFiles"), "PowerShell", "7", "pwsh.exe"),
-		filepath.Join(os.Getenv("ProgramFiles"), "PowerShell", "7-preview", "pwsh.exe"),
-		filepath.Join(os.Getenv("LOCALAPPDATA"), "Microsoft", "WindowsApps", "pwsh.exe"),
-		filepath.Join(os.Getenv("USERPROFILE"), "Applications", "PowerShell-7", "pwsh.exe"),
+	return "pwsh.exe"
+}
+
+// FindPwsh 返回存在的 PowerShell 7 路径。PATH 优先,其次按标准安装候选查找。
+// 空环境变量根目录直接跳过,避免相对路径被误判为安装位置。
+func FindPwsh() (string, bool) {
+	if p, err := exec.LookPath("pwsh.exe"); err == nil {
+		return p, true
 	}
+	var candidates []string
+	add := func(root string, parts ...string) {
+		if root == "" {
+			return
+		}
+		candidates = append(candidates, filepath.Join(append([]string{root}, parts...)...))
+	}
+	add(os.Getenv("ProgramFiles"), "PowerShell", "7", "pwsh.exe")
+	add(os.Getenv("ProgramFiles"), "PowerShell", "7-preview", "pwsh.exe")
+	add(os.Getenv("LOCALAPPDATA"), "Microsoft", "WindowsApps", "pwsh.exe")
+	add(os.Getenv("USERPROFILE"), "Applications", "PowerShell-7", "pwsh.exe")
 	for _, p := range candidates {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
+			return p, true
 		}
 	}
-	return "pwsh.exe"
+	return "", false
 }
 
 // utf16LE 把脚本转成 -EncodedCommand 要的 UTF-16LE 字节。

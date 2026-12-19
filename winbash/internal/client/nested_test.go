@@ -57,3 +57,16 @@ func TestNestedStopRefuses(t *testing.T) {
 		t.Fatalf("错误该说明原因(提到「嵌套」): %v", err)
 	}
 }
+
+// --status-json 也属于管理动作,嵌套里同样必须拒绝且不能碰端点文件。
+func TestNestedStatusJSONRefuses(t *testing.T) {
+	t.Setenv(shell.EnvNested, "1")
+	endpoint := filepath.Join(t.TempDir(), "nested.port")
+
+	if _, err := StatusJSON(endpoint); err == nil || !strings.Contains(err.Error(), "会话") {
+		t.Fatalf("嵌套里 StatusJSON 应拒绝并说明原因: %v", err)
+	}
+	if _, err := os.Stat(endpoint); err == nil {
+		t.Fatal("嵌套里 StatusJSON 写出了端口文件")
+	}
+}

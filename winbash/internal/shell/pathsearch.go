@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -72,4 +73,43 @@ var gitBashUsrBinProbe = gitroot.Default()
 // gitBashUsrBin 返回存在的 Git Bash usr\bin,没有则返回空串。
 func gitBashUsrBin() string {
 	return gitBashUsrBinProbe.Resolve()
+}
+
+// knownUnixCommands are names whose Windows System32 counterparts have
+// materially different semantics from the Git Bash/MSYS tools agents expect.
+var knownUnixCommands = map[string]struct{}{
+	"awk": {}, "sed": {}, "grep": {}, "egrep": {}, "fgrep": {}, "find": {},
+	"sort": {}, "head": {}, "tail": {}, "wc": {}, "xargs": {}, "cut": {},
+	"tr": {}, "uniq": {}, "tee": {}, "diff": {}, "patch": {}, "basename": {},
+	"dirname": {}, "env": {}, "expr": {}, "chmod": {}, "cp": {}, "mv": {},
+	"rm": {}, "touch": {}, "ln": {}, "readlink": {}, "realpath": {},
+	"stat": {}, "du": {}, "df": {}, "tar": {}, "gzip": {}, "gunzip": {},
+	"zip": {}, "unzip": {}, "sh": {}, "bash": {},
+}
+
+func isKnownUnixCommand(name string) bool {
+	name = strings.ToLower(filepath.Base(name))
+	name = strings.TrimSuffix(name, ".exe")
+	_, ok := knownUnixCommands[name]
+	return ok
+}
+
+// isWindowsSystemBinary is deliberately conservative: it only identifies the
+// two Windows system directories, never an arbitrary user PATH entry.
+func isWindowsSystemBinary(path string) bool {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		root = os.Getenv("WINDIR")
+	}
+	if root == "" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	for _, dir := range []string{filepath.Join(root, "System32"), filepath.Join(root, "SysWOW64")} {
+		rel, err := filepath.Rel(dir, clean)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
 }

@@ -853,6 +853,10 @@ func (s *Session) runExternal(ctx context.Context, args []string, hc interp.Hand
 		// 裸名字:locate 那一次扫描的结果直接带走。
 		abs, ok = preAbs, preOK
 	}
+	if ok && !strings.ContainsAny(args[0], `/\\`) && isKnownUnixCommand(args[0]) && gitBashUsrBin() == "" && isWindowsSystemBinary(abs) {
+		fmt.Fprintln(hc.Stderr, errs.Errorf(args[0], "Git Bash 未安装，拒绝执行 Windows System32 同名程序 "+abs, "安装 Git for Windows（真实 Unix 工具位于 Git\\usr\\bin）后重试；如确需 Windows 命令，请使用显式路径"))
+		return interp.ExitStatus(errs.ExitNotFound)
+	}
 	if !ok {
 		// ④ 层:明确报错 + 下一步。不是静默失败,也不是让 mvdan/sh 丢一句
 		// "command not found" 了事 —— 那句话没告诉使用者接下来该做什么。

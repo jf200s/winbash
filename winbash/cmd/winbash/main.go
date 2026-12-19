@@ -81,6 +81,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		serve        bool
 		stop         bool
 		status       bool
+		statusJSON   bool
 		fresh        bool
 		detach       bool
 		strictCwd    bool
@@ -118,6 +119,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	prewarm := fs.Bool("prewarm-pwsh", false, "仅与 --serve 同用:后台预热一个 PowerShell 7 引擎")
 	fs.BoolVar(&stop, "stop", false, "停止 daemon")
 	fs.BoolVar(&status, "status", false, "打印 daemon 状态")
+	fs.BoolVar(&statusJSON, "status-json", false, "以 schema=1 JSON 打印 daemon 状态，不拉起 daemon")
 	fs.BoolVar(&fresh, "fresh", false, "这条命令跑在一次性会话里:之前的变量/set -e/trap/cwd 影响不到它,它也不影响后面的命令")
 	fs.BoolVar(&fresh, "no-state", false, "同 --fresh")
 	fs.BoolVar(&detach, "detach", false, "把脚本交给一个脱离的 winbash 子进程执行,本进程立即返回;子进程输出写入日志文件,日志路径随 pid 一起打印。要求与 -c/--script 同用")
@@ -238,24 +240,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	// --fresh 只对「执行脚本」这条路有意义。和 --serve/--stop/--status 一起给时
 	// 报用法错误,而不是默默忽略 —— 静默忽略会让人以为隔离生效了。
-	if fresh && (serve || stop || status) {
+	if fresh && (serve || stop || status || statusJSON) {
 		fmt.Fprintln(stderr, "winbash: --fresh / --no-state 只用于执行脚本,不能与 --serve/--stop/--status 同用")
 		return 2
 	}
 
 	// --session 只对「执行脚本」这条路有意义。和 --serve/--stop/--status 一起给时
 	// 报用法错误,而不是默默忽略 —— 静默忽略会让人以为会话隔离生效了。
-	if sessionGiven && (serve || stop || status) {
+	if sessionGiven && (serve || stop || status || statusJSON) {
 		fmt.Fprintln(stderr, "winbash: --session 只用于执行脚本,不能与 --serve/--stop/--status 同用")
 		return 2
 	}
 
-	if *jsonBatch && (serve || stop || status || detach || len(fs.Args()) > 0 ||
+	if *jsonBatch && (serve || stop || status || statusJSON || detach || len(fs.Args()) > 0 ||
 		(!explicit["c"] && !explicit["script"]) || ((explicit["json"] || explicit["j"]) && !jsonOut)) {
 		fmt.Fprintln(stderr, "winbash: --json-batch 需要 -c/--script，不能与管理操作、--detach、位置参数或 --json=false 同用")
 		return 2
 	}
-	if strictCwd && (serve || stop || status) {
+	if strictCwd && (serve || stop || status || statusJSON) {
 		fmt.Fprintln(stderr, "winbash: --strict-cwd 只用于执行脚本,不能与 --serve/--stop/--status 同用")
 		return 2
 	}
@@ -268,7 +270,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// 与 --serve/--stop/--status 同给时报用法错误(与 --fresh/--session 的守卫同一原则);
 	// 位置参数形式的脚本(`winbash --detach ls -l`)也算「没给 -c」—— --detach 的
 	// 语义是「把**这段脚本**交给脱离进程」,靠 -c/--script 把边界画清楚。
-	if detach && (serve || stop || status) {
+	if detach && (serve || stop || status || statusJSON) {
 		fmt.Fprintln(stderr, "winbash: --detach 只用于执行脚本,不能与 --serve/--stop/--status 同用")
 		return 2
 	}
@@ -322,27 +324,27 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "winbash: --batch-compress 只能与 --batch-envelope 同用")
 		return 2
 	}
-	if *batch && (scriptGiven || serve || stop || status || detach || wait.count != 0 || *jsonBatch || jsonOut) {
+	if *batch && (scriptGiven || serve || stop || status || statusJSON || detach || wait.count != 0 || *jsonBatch || jsonOut) {
 		fmt.Fprintln(stderr, "winbash: --batch 从 stdin 读取脚本数组，不能与 -c、位置参数、管理操作、--detach、--wait、--json 或 --json-batch 同用")
 		return 2
 	}
-	if scriptGiven && (serve || stop || status) {
+	if scriptGiven && (serve || stop || status || statusJSON) {
 		fmt.Fprintln(stderr, "winbash: -c / 位置参数是要执行的脚本;--serve/--stop/--status 只用于 daemon 管理,不能同用")
 		return 2
 	}
-	if jsonOut && (serve || stop || status) {
+	if jsonOut && (serve || stop || status || statusJSON) {
 		fmt.Fprintln(stderr, "winbash: --json/-j 只用于执行脚本的输出;--serve/--stop/--status 只用于 daemon 管理,不能同用")
 		return 2
 	}
 
-	// --serve / --stop / --status 是三个**互斥**的管理动作,必须三选一。
+	// --serve / --stop / --status / --status-json 是四个**互斥**的管理动作,必须三选一。
 	//
 	// 不校验的后果不是"忽略一个"那么轻 —— 它们按 if 顺序取第一个,而 `if serve` 在最前,
 	// 于是实测:`--serve --stop` **真的去 serve 并常驻**,使用者想停掉 daemon,却把
 	// 自己挂在一个前台 daemon 上;`--serve --status` 同样挂住。这是「不静默做错事」
 	// 的直接违反,而且是最容易踩到的一种(两个开关都在手边、以为可以一起给)。
-	if n := btoi(serve) + btoi(stop) + btoi(status); n > 1 {
-		fmt.Fprintln(stderr, "winbash: --serve / --stop / --status 是三个互斥的管理动作,只能给一个")
+	if n := btoi(serve) + btoi(stop) + btoi(status) + btoi(statusJSON); n > 1 {
+		fmt.Fprintln(stderr, "winbash: --serve / --stop / --status / --status-json 是四个互斥的管理动作,只能给一个")
 		return 2
 	}
 
@@ -375,6 +377,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if stop {
 		if err := client.Stop(endpoint); err != nil {
 			fmt.Fprintln(stderr, "winbash:", err)
+			return 1
+		}
+		return 0
+	}
+	if statusJSON {
+		out, err := client.StatusJSON(endpoint)
+		if err != nil {
+			fmt.Fprintln(stderr, "winbash:", err)
+			return 1
+		}
+		if err := writeOutput(stdout, "--status-json", []byte(out+"\n"), stderr); err != nil {
 			return 1
 		}
 		return 0

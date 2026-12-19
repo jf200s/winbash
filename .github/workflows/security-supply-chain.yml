@@ -1,0 +1,42 @@
+name: Security and supply chain
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck-and-module-sbom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: winbash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: winbash/go.mod
+          cache-dependency-path: winbash/go.sum
+      - name: Run govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+      - name: Export module SBOM and build metadata
+        run: |
+          mkdir -p ../artifacts
+          go list -m -json all > ../artifacts/sbom-go-modules.json
+          go version > ../artifacts/go-version.txt
+          go env GOOS GOARCH GOVERSION > ../artifacts/go-env.txt
+          git rev-parse HEAD > ../artifacts/commit.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: security-supply-chain-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
