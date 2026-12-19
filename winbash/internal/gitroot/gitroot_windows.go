@@ -26,6 +26,8 @@ const (
 	regSZ            = 1
 	rrfRTAny         = 0x0000ffff
 	rrfNoExpand      = 0x10000000
+	rrfSubKeyWOW6464 = 0x00010000
+	rrfSubKeyWOW6432 = 0x00020000
 	gitForWindowsKey = `SOFTWARE\GitForWindows`
 	installPathValue = "InstallPath"
 )
@@ -240,6 +242,24 @@ func scoopWingetUsrBins(getenv func(string) string) []string {
 // accepted; RRF_NOEXPAND plus the explicit type check rejects REG_EXPAND_SZ and
 // other value types instead of guessing or executing reg.exe.
 func ReadRegistryInstallPath(root uintptr, subkey string) (uint32, string) {
+	// Git for Windows may be installed by a 32-bit installer on a 64-bit host.
+	// RegGetValue's default view follows the bitness of this process, so probe
+	// both explicit WOW64 views as well. Keep REG_SZ-only behavior: a valid
+	// REG_EXPAND_SZ must not be guessed or expanded by the shell.
+	var lastType uint32
+	for _, view := range []uint32{0, rrfSubKeyWOW6464, rrfSubKeyWOW6432} {
+		typ, value := readRegistryInstallPath(root, subkey, view)
+		if typ == regSZ && value != "" {
+			return typ, value
+		}
+		if typ != 0 {
+			lastType = typ
+		}
+	}
+	return lastType, ""
+}
+
+func readRegistryInstallPath(root uintptr, subkey string, view uint32) (uint32, string) {
 	subkeyPtr, err := syscall.UTF16PtrFromString(subkey)
 	if err != nil {
 		return 0, ""
@@ -254,7 +274,7 @@ func ReadRegistryInstallPath(root uintptr, subkey string) (uint32, string) {
 		root,
 		uintptr(unsafe.Pointer(subkeyPtr)),
 		uintptr(unsafe.Pointer(valuePtr)),
-		uintptr(rrfRTAny|rrfNoExpand),
+		uintptr(rrfRTAny|rrfNoExpand|view),
 		uintptr(unsafe.Pointer(&typ)),
 		0,
 		uintptr(unsafe.Pointer(&size)),
@@ -272,7 +292,7 @@ func ReadRegistryInstallPath(root uintptr, subkey string) (uint32, string) {
 		root,
 		uintptr(unsafe.Pointer(subkeyPtr)),
 		uintptr(unsafe.Pointer(valuePtr)),
-		uintptr(rrfRTAny|rrfNoExpand),
+		uintptr(rrfRTAny|rrfNoExpand|view),
 		uintptr(unsafe.Pointer(&typ)),
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(unsafe.Pointer(&outSize)),
