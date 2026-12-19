@@ -441,6 +441,9 @@ func (c *Conn) Calls() int {
 func (c *Conn) Dead() bool { return c.dead.Load() }
 
 func writeFrame(w io.Writer, body []byte) error {
+	if len(body) == 0 || len(body) > maxFrameBytes {
+		return fmt.Errorf("pwsh: request frame size %d outside 1..%d", len(body), maxFrameBytes)
+	}
 	var hdr [4]byte
 	binary.LittleEndian.PutUint32(hdr[:], uint32(len(body)))
 	if err := writeFull(w, hdr[:]); err != nil {

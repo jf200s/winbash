@@ -294,6 +294,15 @@ func TestWriteFrameRejectsZeroProgress(t *testing.T) {
 	}
 }
 
+func TestWriteFrameRejectsInvalidRequestSize(t *testing.T) {
+	if err := writeFrame(io.Discard, nil); err == nil {
+		t.Fatal("zero-length request frame must be rejected")
+	}
+	if err := writeFrame(io.Discard, make([]byte, maxFrameBytes+1)); err == nil {
+		t.Fatal("oversized request frame must be rejected")
+	}
+}
+
 type frameErrorWriter struct{ err error }
 
 func (w frameErrorWriter) Write(p []byte) (int, error) {
