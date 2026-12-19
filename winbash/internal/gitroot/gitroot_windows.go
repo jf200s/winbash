@@ -242,13 +242,20 @@ func scoopWingetUsrBins(getenv func(string) string) []string {
 // accepted; RRF_NOEXPAND plus the explicit type check rejects REG_EXPAND_SZ and
 // other value types instead of guessing or executing reg.exe.
 func ReadRegistryInstallPath(root uintptr, subkey string) (uint32, string) {
-	// Git for Windows may be installed by a 32-bit installer on a 64-bit host.
-	// RegGetValue's default view follows the bitness of this process, so probe
-	// both explicit WOW64 views as well. Keep REG_SZ-only behavior: a valid
-	// REG_EXPAND_SZ must not be guessed or expanded by the shell.
+	return probeRegistryInstallPath(func(view uint32) (uint32, string) {
+		return readRegistryInstallPath(root, subkey, view)
+	})
+}
+
+// probeRegistryInstallPath tries the native view, then both explicit WOW64
+// views. Git for Windows may be installed by a 32-bit installer on a 64-bit
+// host, and RegGetValue's default view follows the bitness of this process.
+// Keep REG_SZ-only behavior: a valid REG_EXPAND_SZ must not be guessed or
+// expanded by the shell.
+func probeRegistryInstallPath(read func(view uint32) (uint32, string)) (uint32, string) {
 	var lastType uint32
 	for _, view := range []uint32{0, rrfSubKeyWOW6464, rrfSubKeyWOW6432} {
-		typ, value := readRegistryInstallPath(root, subkey, view)
+		typ, value := read(view)
 		if typ == regSZ && value != "" {
 			return typ, value
 		}
