@@ -208,11 +208,30 @@ func parseExecPathOutput(out string) []string {
 
 func scoopWingetUsrBins(getenv func(string) string) []string {
 	var out []string
-	if up := strings.TrimSpace(getenv("USERPROFILE")); up != "" {
-		out = append(out, filepath.Join(up, `scoop`, `apps`, `git`, `current`, `usr`, `bin`))
+	appendUnique := func(dir string) {
+		if dir == "" {
+			return
+		}
+		for _, old := range out {
+			if strings.EqualFold(filepath.Clean(old), filepath.Clean(dir)) {
+				return
+			}
+		}
+		out = append(out, dir)
+	}
+	// Scoop's installer supports overriding the per-user root with SCOOP and
+	// the global root with SCOOP_GLOBAL. Prefer those explicit roots, while
+	// retaining the documented USERPROFILE fallback when SCOOP is unset.
+	if scoop := strings.TrimSpace(getenv("SCOOP")); scoop != "" {
+		appendUnique(filepath.Join(scoop, `apps`, `git`, `current`, `usr`, `bin`))
+	} else if up := strings.TrimSpace(getenv("USERPROFILE")); up != "" {
+		appendUnique(filepath.Join(up, `scoop`, `apps`, `git`, `current`, `usr`, `bin`))
+	}
+	if global := strings.TrimSpace(getenv("SCOOP_GLOBAL")); global != "" {
+		appendUnique(filepath.Join(global, `apps`, `git`, `current`, `usr`, `bin`))
 	}
 	if la := strings.TrimSpace(getenv("LOCALAPPDATA")); la != "" {
-		out = append(out, filepath.Join(la, `Programs`, `Git`, `usr`, `bin`))
+		appendUnique(filepath.Join(la, `Programs`, `Git`, `usr`, `bin`))
 	}
 	return out
 }

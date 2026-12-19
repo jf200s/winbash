@@ -385,6 +385,34 @@ func TestScoopWingetUsrBins(t *testing.T) {
 	}
 }
 
+func TestScoopWingetUsrBinsHonorsScoopRoots(t *testing.T) {
+	user := t.TempDir()
+	global := t.TempDir()
+	local := t.TempDir()
+	env := map[string]string{
+		"SCOOP":        user,
+		"SCOOP_GLOBAL": global,
+		"USERPROFILE":  filepath.Join(t.TempDir(), "ignored-profile"),
+		"LOCALAPPDATA": local,
+	}
+	getenv := func(k string) string { return env[k] }
+
+	got := scoopWingetUsrBins(getenv)
+	want := []string{
+		filepath.Join(user, `apps`, `git`, `current`, `usr`, `bin`),
+		filepath.Join(global, `apps`, `git`, `current`, `usr`, `bin`),
+		filepath.Join(local, `Programs`, `Git`, `usr`, `bin`),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("数量不对:got=%q want=%q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 条不对:got=%q want=%q", i, got[i], want[i])
+		}
+	}
+}
+
 func TestParseExecPathOutput(t *testing.T) {
 	if got := parseExecPathOutput("\r\nC:/Program Files/Git/ucrt64/libexec/git-core\r\n"); len(got) != 1 || got[0] != "C:/Program Files/Git/ucrt64/libexec/git-core" {
 		t.Fatalf("应取第一行非空:got=%q", got)
