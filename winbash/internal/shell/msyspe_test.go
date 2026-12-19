@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +44,36 @@ func syntheticPE(dll string, tail int) []byte {
 type countingReaderAt struct {
 	r    *bytes.Reader
 	read int
+}
+
+type cacheFileInfo struct {
+	name string
+	size int64
+	mod  time.Time
+}
+
+func (f cacheFileInfo) Name() string       { return f.name }
+func (f cacheFileInfo) Size() int64        { return f.size }
+func (f cacheFileInfo) Mode() os.FileMode  { return 0o700 }
+func (f cacheFileInfo) ModTime() time.Time { return f.mod }
+func (f cacheFileInfo) IsDir() bool        { return false }
+func (f cacheFileInfo) Sys() any           { return nil }
+
+func TestMSYSBinaryCacheIsBounded(t *testing.T) {
+	c := newMSYSBinaryCache()
+	mod := time.Now()
+	for i := 0; i < maxMSYSBinaryCacheEntries+1; i++ {
+		path := filepath.Join("cache", strconv.Itoa(i))
+		c.store(path, cacheFileInfo{name: path, mod: mod}, i%2 == 0)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if got := len(c.entries); got != maxMSYSBinaryCacheEntries {
+		t.Fatalf("cache entries=%d want %d", got, maxMSYSBinaryCacheEntries)
+	}
+	if _, ok := c.entries[filepath.Join("cache", "0")]; ok {
+		t.Fatal("least-recently-used cache entry was not evicted")
+	}
 }
 
 func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {

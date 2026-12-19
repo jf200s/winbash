@@ -19,6 +19,7 @@ package shell
 
 import (
 	"bytes"
+	"container/list"
 	"encoding/binary"
 	"io"
 	"os"
@@ -76,11 +77,61 @@ func quoteMSYSArg(s string) string {
 
 // msysBinaryCache 缓存 isMSYSBinary 的判定，并随文件身份/大小/mtime 变化失效。
 type msysCacheEntry struct {
+	path   string
 	info   os.FileInfo
 	result bool
 }
 
-var msysBinaryCache sync.Map // string -> msysCacheEntry
+const maxMSYSBinaryCacheEntries = 1024
+
+type msysBinaryCacheState struct {
+	mu      sync.Mutex
+	lru     *list.List
+	entries map[string]*list.Element
+}
+
+func newMSYSBinaryCache() *msysBinaryCacheState {
+	return &msysBinaryCacheState{lru: list.New(), entries: make(map[string]*list.Element)}
+}
+
+func (c *msysBinaryCacheState) load(path string, info os.FileInfo) (bool, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.entries[path]
+	if !ok {
+		return false, false
+	}
+	e := elem.Value.(msysCacheEntry)
+	if e.info == nil || e.info.Size() != info.Size() || !e.info.ModTime().Equal(info.ModTime()) || !os.SameFile(e.info, info) {
+		delete(c.entries, path)
+		c.lru.Remove(elem)
+		return false, false
+	}
+	c.lru.MoveToFront(elem)
+	return e.result, true
+}
+
+func (c *msysBinaryCacheState) store(path string, info os.FileInfo, result bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[path]; ok {
+		elem.Value = msysCacheEntry{path: path, info: info, result: result}
+		c.lru.MoveToFront(elem)
+	} else {
+		elem := c.lru.PushFront(msysCacheEntry{path: path, info: info, result: result})
+		c.entries[path] = elem
+	}
+	for len(c.entries) > maxMSYSBinaryCacheEntries {
+		elem := c.lru.Back()
+		if elem == nil {
+			break
+		}
+		delete(c.entries, elem.Value.(msysCacheEntry).path)
+		c.lru.Remove(elem)
+	}
+}
+
+var msysBinaryCache = newMSYSBinaryCache()
 
 // msysRuntimeDLLs 是各代 MSYS/Cygwin runtime 的 DLL 名。命中任意一个就说明
 // 这个 exe 的 argv 由 build_argv 解析。
@@ -114,14 +165,11 @@ func isMSYSBinary(abs string) bool {
 	if err != nil || info.IsDir() {
 		return false
 	}
-	if raw, ok := msysBinaryCache.Load(abs); ok {
-		e := raw.(msysCacheEntry)
-		if e.info != nil && e.info.Size() == info.Size() && e.info.ModTime().Equal(info.ModTime()) && os.SameFile(e.info, info) {
-			return e.result
-		}
+	if result, ok := msysBinaryCache.load(abs, info); ok {
+		return result
 	}
 	v := importsMSYSRuntime(abs, info.Size())
-	msysBinaryCache.Store(abs, msysCacheEntry{info: info, result: v})
+	msysBinaryCache.store(abs, info, v)
 	return v
 }
 
