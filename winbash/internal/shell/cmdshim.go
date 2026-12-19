@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,12 +28,17 @@ type shimCall struct {
 	Args []string // 垫片里写死、必须排在前面的参数(脚本路径等)
 }
 
+// maxShimBytes bounds the amount of a .cmd/.bat file we parse. A Node shim is
+// normally a few KB; accepting arbitrarily large files lets an untrusted PATH
+// entry force a daemon to allocate the whole file and scan it repeatedly.
+const maxShimBytes = 1 << 20
+
 // resolveNodeShim 尝试把一个 .cmd / .bat 垫片翻译成直接 exec。
 //
 // searchPath 用来解析裸 `node`(垫片里的 ELSE 分支就是这个)。
 // ok=false 表示「不是我们能安全翻译的形状」,调用方必须保持原样拒绝。
 func resolveNodeShim(shimPath, searchPath string) (shimCall, bool) {
-	raw, err := os.ReadFile(shimPath)
+	raw, err := readShimFile(shimPath)
 	if err != nil {
 		return shimCall{}, false
 	}
@@ -68,6 +74,30 @@ func resolveNodeShim(shimPath, searchPath string) (shimCall, bool) {
 	}
 
 	return shimCall{Prog: prog, Args: scriptArgs}, true
+}
+
+// readShimFile reads at most maxShimBytes and rejects a file that is larger.
+// Stat is only an early rejection; the bounded read also handles a file that
+// grows between Stat and Read without allocating unbounded memory.
+func readShimFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil {
+		return nil, err
+	} else if st.Size() > maxShimBytes {
+		return nil, os.ErrInvalid
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxShimBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxShimBytes {
+		return nil, os.ErrInvalid
+	}
+	return raw, nil
 }
 
 // ── 变量 ────────────────────────────────────────────────────────────────
