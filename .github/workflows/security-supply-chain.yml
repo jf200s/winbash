@@ -11,10 +11,11 @@ permissions:
 
 jobs:
   govulncheck-and-module-sbom:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 20
     defaults:
       run:
+        shell: bash
         working-directory: winbash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -27,7 +28,7 @@ jobs:
       - name: Run govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-          "$(go env GOPATH)/bin/govulncheck" ./...
+          "$(go env GOPATH)/bin/govulncheck.exe" ./...
       - name: Export module SBOM and build metadata
         run: |
           mkdir -p ../artifacts
