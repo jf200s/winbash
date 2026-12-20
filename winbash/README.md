@@ -44,9 +44,10 @@ go build -o winbash.exe ./cmd/winbash
 这是本机配置,不是开箱状态。)
 
 **③ 层有个硬前提**:真实工具(`sed`/`awk`/`find`/`head`/`tail`/`wc`/`sort`…)来自 Git for Windows
-的 `usr\bin`(③ 层搜索路径把它排在最前)。没装 Git for Windows 时这些命令会 `127`,
-`find`/`sort` 会落到 `C:\Windows\System32` 的同名程序、拿到完全不同的语义
-(Windows 的 `find` 是"在文件里找字符串"、`sort` 按本地代码页)。
+的 `usr\bin`(③ 层搜索路径把它排在最前)。没装 Git for Windows 时，不在搜索路径里的这些命令会 `127`；
+如果裸命令只命中 `C:\Windows\System32` / `SysWOW64` 的同名程序，winbash 也会以 `127` 拒绝并提示
+安装 Git for Windows 或改用显式路径，不再静默执行语义不同的 Windows `find`/`sort`
+(Windows 的 `find` 是"在文件里找字符串"、`sort` 按本地代码页；显式路径仍可调用 Windows 程序)。
 
 ## 命令行
 
@@ -60,8 +61,8 @@ go build -o winbash.exe ./cmd/winbash
 | `--batch` | 从 stdin 读 UTF-8 JSON 脚本数组；一批只用一个 CLI 进程、一次请求，按输入顺序返回结果数组。见「批量脚本」 |
 | `--batch-envelope` | 仅与 `--batch` 同用：stdout 改为 schema=1 的**版本化结果封套**（`version` / `results` / `completed_count` / `stopped_at` / `reason` / `execution_uncertain` / `first_exit` / `failed_index`），在取消或结果超限时保留已完成进度并区分「结果缺失」与「未执行」。不带该旗标时旧数组输出字节不变。见「批量脚本」 |
 | `--batch-compress` | 与 `--batch --batch-envelope` 同用；只压缩 daemon↔client 传输，stdout 仍输出原 JSON，压缩无收益时保持未压缩。 |
-| `-c` / `--script` | 要执行的脚本(也可以直接写位置参数:`winbash ls -l`)。**-c 后面的位置参数**按真 bash 语义绑成 $0/$1…(`winbash -c 'echo $0 $1' foo bar` 输出 `foo bar`,与 `bash -c` 及脚本文件路径的绑法一致;修之前它们被静默扔掉)。参数按参数传,引号与空格原样保留。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,不会顺带执行脚本 |
-| `--json` / `-j` | 输出类型化 JSON 数组。与 `--detach` 同用时,父进程 stdout 改为单个状态对象(`pid` / `log` / `wait`,等待时另带 `exit`),子进程的实际输出仍进日志。**是整次调用的开关,写在 `-c` 之前**。**与 `--serve`/`--stop`/`--status` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,`--status` 的输出也不是 JSON |
+| `-c` / `--script` | 要执行的脚本(也可以直接写位置参数:`winbash ls -l`)。**-c 后面的位置参数**按真 bash 语义绑成 $0/$1…(`winbash -c 'echo $0 $1' foo bar` 输出 `foo bar`,与 `bash -c` 及脚本文件路径的绑法一致;修之前它们被静默扔掉)。参数按参数传,引号与空格原样保留。**与 `--serve`/`--stop`/`--status`/`--status-json` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,不会顺带执行脚本 |
+| `--json` / `-j` | 输出类型化 JSON 数组。与 `--detach` 同用时,父进程 stdout 改为单个状态对象(`pid` / `log` / `wait`,等待时另带 `exit`),子进程的实际输出仍进日志。**是整次调用的开关,写在 `-c` 之前**。**与 `--serve`/`--stop`/`--status`/`--status-json` 不能同用**(`exit 2`)—— 管理开关只用于 daemon 管理,要看状态 JSON 用 `--status-json`(两者不能同用) |
 | `--serve` | 前台运行 daemon |
 | `--prewarm-pwsh` | 仅与 `--serve` 同用。后台提前启动一个 PowerShell 7 进程，占用相应内存，不阻塞监听。默认及自动拉起时不预热。见下文 |
 | `--stop` / `--status` / `--status-json` | 停掉 / 查看 daemon(都不会把它拉起来)。三者都有 **5 s 上限**(`client.manageTimeout`),但那是**最后的保险**,不是常态:并发化之后它们**不再排队** —— op 分派在会话队列**之前**(见 `daemon.handleConn`),所以 daemon 正被一条长命令占着时它们仍会**立刻**返回真状态。5 s 只在 daemon 卡在关停这类极端情况下才兑现(端到端测试 `TestManageCommandsDoNotQueueBehindLongCommand` 钉着「忙时立刻返回」)。**`--stop` 的执行语义**:先把监听关掉、端口文件删掉(client 收到 OK 时 daemon 已经"消失"),再给正在跑的命令 **5 s 宽限**(`daemon.stopGrace`)让它收尾,到点仍在跑的会被取消 |
@@ -69,9 +70,9 @@ go build -o winbash.exe ./cmd/winbash
 | `--idle` | 空闲多久后 daemon 退出,默认 `30m`(`0` = 永不；负数用法错误 `exit 2`) |
 | `--timeout` | 单次请求超时,默认 `300s`（`0` = 不设限；负数用法错误 `exit 2`）。客户端从编码请求开始计时；daemon 从收齐请求帧开始计时，会话初始化、排队和执行共用一份预算，出队已超时的脚本不会启动。两端计时差包括编码和传输时间，客户端超时本身不保证脚本未执行。自动启动 daemon 的等待另计；嵌套执行也受超时约束。 |
 | `--fresh` / `--no-state` | 这条命令跑在**一次性会话**里:前面的变量 / `set -e` / `trap` / 函数影响不到它,它设的也不留给后面的命令。默认**不用**,会话照旧持久(见下文「会话级状态」) |
-| `--strict-cwd` | **严格工作目录模式**:当前目录必须是可验证、可实际进入的绝对路径（daemon 在执行前重新验证，包括排队期间目录被删除的情况），否则返回非零且**不执行脚本**。默认关闭以保持旧交互兼容（切目录失败仅提示、仍在原目录执行）。支持 `-c`/`--script`、`--batch` 与 `--detach`；不能与 `--serve`/`--stop`/`--status`、`--json-batch` 同用（`exit 2`） |
-| `--session <名>` | 这条命令落到哪个**会话**。同名会话内严格 FIFO 串行、状态(变量 / 函数 / `set -e` / `trap`)照旧跨命令持久;不同名会话之间**真并行**。默认值取自环境变量 `WINBASH_SESSION_NAME`(并行子代理就不必每条命令都写这个 flag),空 = **默认会话**,与引入本选项之前完全等价。与 `--fresh` 不能同用(`exit 2`),也不能与 `--serve`/`--stop`/`--status` 同用(`exit 2`)。会话名须为合法 UTF-8 且不含控制字符(换行/制表/ESC/NUL 等),否则 `exit 2`;空串为默认会话。**嵌套调用里静默不生效**,见下文 |
-| `--detach` | 把 `-c`/`--script` 的脚本交给一个**脱离的** winbash 子进程执行,本进程立即返回:拉起 DETACHED_PROCESS + 独立进程组的子进程(父进程不 wait,脚本活过本次调用),子进程的 stdout+stderr 全部落进日志文件 `%TEMP%\winbash-detach-*.log`,父进程打出一行结果(含 pid 与日志完整路径)后 `exit 0`。**必须与 `-c`/`--script` 同用**(`exit 2`;位置参数不算),也不能与 `--serve`/`--stop`/`--status` 同用(`exit 2`)。透传给子进程的是「执行脚本」这条路的**显式**参数:`--json`/`--fresh`/`--session`/`--endpoint`/`--timeout`/`--idle` 与 `-c` 后的位置参数;没显式给的用各自的默认(`--endpoint` 默认端口文件没问题 —— daemon 常驻 30 分钟,脱离进程来得及接上)。脚本跑成什么样(语法错、daemon 不在、退出码)只看日志,父进程一律报成功 —— **要父进程回传子进程的真实退出码就加 `--wait`**。拉起失败(exe 消失、临时目录不可写)才是父进程的错误。详见下文「后台任务:`cmd &` 与 `--detach`」 |
+| `--strict-cwd` | **严格工作目录模式**:当前目录必须是可验证、可实际进入的绝对路径（daemon 在执行前重新验证，包括排队期间目录被删除的情况），否则返回非零且**不执行脚本**。默认关闭以保持旧交互兼容（切目录失败仅提示、仍在原目录执行）。支持 `-c`/`--script`、`--batch` 与 `--detach`；不能与 `--serve`/`--stop`/`--status`/`--status-json`、`--json-batch` 同用（`exit 2`） |
+| `--session <名>` | 这条命令落到哪个**会话**。同名会话内严格 FIFO 串行、状态(变量 / 函数 / `set -e` / `trap`)照旧跨命令持久;不同名会话之间**真并行**。默认值取自环境变量 `WINBASH_SESSION_NAME`(并行子代理就不必每条命令都写这个 flag),空 = **默认会话**,与引入本选项之前完全等价。与 `--fresh` 不能同用(`exit 2`),也不能与 `--serve`/`--stop`/`--status`/`--status-json` 同用(`exit 2`)。会话名须为合法 UTF-8 且不含控制字符(换行/制表/ESC/NUL 等),否则 `exit 2`;空串为默认会话。**嵌套调用里静默不生效**,见下文 |
+| `--detach` | 把 `-c`/`--script` 的脚本交给一个**脱离的** winbash 子进程执行,本进程立即返回:拉起 DETACHED_PROCESS + 独立进程组的子进程(父进程不 wait,脚本活过本次调用),子进程的 stdout+stderr 全部落进日志文件 `%TEMP%\winbash-detach-*.log`,父进程打出一行结果(含 pid 与日志完整路径)后 `exit 0`。**必须与 `-c`/`--script` 同用**(`exit 2`;位置参数不算),也不能与 `--serve`/`--stop`/`--status`/`--status-json` 同用(`exit 2`)。透传给子进程的是「执行脚本」这条路的**显式**参数:`--json`/`--fresh`/`--session`/`--endpoint`/`--timeout`/`--idle` 与 `-c` 后的位置参数;没显式给的用各自的默认(`--endpoint` 默认端口文件没问题 —— daemon 常驻 30 分钟,脱离进程来得及接上)。脚本跑成什么样(语法错、daemon 不在、退出码)只看日志,父进程一律报成功 —— **要父进程回传子进程的真实退出码就加 `--wait`**。拉起失败(exe 消失、临时目录不可写)才是父进程的错误。详见下文「后台任务:`cmd &` 与 `--detach`」 |
 | `--wait` | 与 `--detach` 同用:父进程**等**脱离的子进程跑完,并把子进程的**真实退出码**原样带出去(脚本 `exit 7` → 父进程 7;语法错 → 与直接跑同码)。`Wait()` 返回非 `ExitError` 的失败、或 `ExitCode()` 给出非正值时给确定的非零码 `1`,绝不退化成 0。**必须与 `--detach` 同用**(`exit 2` + 三行式指路),重复给也 `exit 2`。不转发给子进程 |
 | `--forget-session <名>` | 只销毁指定的空闲具名会话，不会拉起 daemon；只能搭配 `--endpoint`。详见下方「会话级状态与当前限制」 |
 | bash 的启动选项 | `-noprofile` / `--norc` / `--noediting` / `--posix` / `-l` / `-i` **接受但无作用**。把 winbash 设成默认 shell 后,宿主/工具链会按 bash 的约定拼命令行(实测 `winbash.exe -noprofile -c …`),不接受它们就等于**一条命令都跑不了**。它们要求的都是"别做额外的事"(不读 profile/rc、无行编辑),而 winbash 本来就不读 profile、没有交互 REPL,所以行为上已经满足 —— 不存在被忽略的副作用。要求**额外行为**的选项(如 `-s` 从 stdin 读脚本)不在名单里,照旧按未知 flag 报错 `2` |
@@ -123,7 +124,7 @@ AI 或脚本需要探测本机 winbash 时，优先用这三个纯本地命令�
 
 | 场景 | 契约 | 副作用 / 失败语义 |
 |---|---|---|
-| `--serve` / `--stop` / `--status` / `--status-json` | 四者互斥，只能给一个；不能与 `-c`/`--script`、位置参数、`--json`、`--fresh`、`--session`、`--strict-cwd`、`--detach`/`--wait`、`--json-batch`、`--batch` 等脚本/JSON 参数同用（`exit 2`） | `--stop`/`--status` 不自动拉起 daemon；`--stop` 先关监听并删端点，再给运行中命令最多 5 s 宽限；管理操作不受协议版本检查阻挡 |
+| `--serve` / `--stop` / `--status` / `--status-json` | 四者互斥，只能给一个；不能与 `-c`/`--script`、位置参数、`--json`、`--fresh`、`--session`、`--strict-cwd`、`--detach`/`--wait`、`--json-batch`、`--batch` 等脚本/JSON 参数同用（`exit 2`） | `--stop`/`--status`/`--status-json` 不自动拉起 daemon；`--stop` 先关监听并删端点，再给运行中命令最多 5 s 宽限；管理操作不受协议版本检查阻挡 |
 | `--` | 终止 flag 解析；其后以 `-` 开头的词都是位置参数。有 `-c`/`--script` 时按 `$0/$1…` 原样绑定（含 `-dash`、`--json`）；没有 `-c`/`--script` 时位置参数拼成脚本文本 | `--detach` 子进程命令行同样在位置参数前补 `--`，避免二次被当 flag |
 | 空脚本 `-c ''` / `--script ''` | 显式给了脚本旗标但文本为空（或仅空白）→ `exit 2`；不会再拿位置参数顶替第二份脚本 | 不执行任何命令，无副作用 |
 | `--fresh=false` / `--no-state=false` | 布尔否定按实际值 false 处理：不启用一次性会话，仍复用默认/显式 `--session`；只有值为 true 才触发一次性会话及与显式 `--session` 的冲突（`exit 2`） | 环境变量 `WINBASH_SESSION_NAME` 只是 `--session` 默认值，不与 `--fresh` 冲突 |
@@ -232,7 +233,7 @@ winbash: client: daemon 没有协议版本(它是旧版),与本端(6)不兼容
 同一理由适用于 **6**:旧 daemon 不认识 `strict_cwd` 字段,会当成没写并在原目录执行 ——
 `--strict-cwd` 承诺目录不可验证时不运行脚本,静默降级到旧目录比直接报错更危险。
 
-处置只有一步:**`winbash --stop`**。`--stop` 与 `--status` **刻意不参与版本检查** ——
+处置只有一步:**`winbash --stop`**。`--stop`、`--status` 与 `--status-json` **刻意不参与版本检查** ——
 否则「版本不匹配时先 `--stop`」这个推荐处置会被版本检查自己挡掉,陷入「要停它得先连上它」的死锁。
 
 同理,**不认识的 `op` 一律拒绝**(`exit 2`),不落到「执行脚本」路径上。修之前 `switch req.Op`
@@ -241,7 +242,7 @@ winbash: client: daemon 没有协议版本(它是旧版),与本端(6)不兼容
 
 另外两个**同类陷阱**(都是本机实测过的,不是推测):
 - **`WINBASH_SESSION_NAME` 只影响「执行脚本」那条路**。它给 `--session` 提供默认值,但**不会**
-  让 `--serve`/`--stop`/`--status`/`--fresh` 变成用法错误 —— 判据是「用户有没有显式写这个 flag」,
+  让 `--serve`/`--stop`/`--status`/`--status-json`/`--fresh` 变成用法错误 —— 判据是「用户有没有显式写这个 flag」,
   不是「值非空」。修之前按值判断,结果设了它连 daemon 都起不来,而 `--stop` 恰恰是上面那唯一的处置。
 - **`--idle 0`(永不退出)只在 `--serve` 这条显式路径上成立**。自动拉起 daemon 时 `0` 不会被转发
   (它表达的是「不指定」而不是「永不」),所以用 `-c` 调起来的那只会落回默认的 30 分钟。
@@ -667,7 +668,7 @@ daemon 会删除端口文件并**拒绝启动**(`--serve` 退出码 1,错误里�
 
 附带三条:
 
-- 嵌套里的 `--status` / `--stop` 会**报错**:它们要看/停的正是"自己所在的那个 daemon"。请从外面执行。
+- 嵌套里的 `--status` / `--stop` / `--status-json` 会**报错**:它们要看/停的正是"自己所在的那个 daemon"。请从外面执行。
 - **嵌套里 `--session` 静默不生效**(已知限制)。这条路走的是本进程内的一次性会话
   (`client.RunTimeout` 的嵌套分支),`Session` 选项在那条路径上**根本没被应用** —— 写
   `--session build` 不报错,但也不会真的落到 build 会话。要分会话就在**非嵌套**的调用里指定。
@@ -679,9 +680,9 @@ daemon 会删除端口文件并**拒绝启动**(`--serve` 退出码 1,错误里�
 
 | 现象 | 去哪看 |
 |---|---|
-| 替换过 `winbash.exe` 之后报「daemon 没有协议版本(它是旧版),与本端(6)不兼容」 | **「升级与协议版本」**:旧 daemon 还活着是正常状态,处置只有一步 `winbash --stop`;`--stop`/`--status` 刻意不参与版本检查,否则「要停它得先连上它」会死锁 |
-| 设了 `WINBASH_SESSION_NAME` 之后 `--stop`/`--status`(或拉 daemon)出问题 | **「升级与协议版本」的「同类陷阱」**:它只给 `--session` 提供默认值,**不碰** `--serve`/`--stop`/`--status`/`--fresh`(按值判断导致连 daemon 都起不来的旧 bug 已修;但这个变量只影响「执行脚本」那条路) |
-| 嵌套调用(winbash 里再调 winbash)里写 `--session`,不报错但也没落到那个会话 | **「嵌套调用」**:嵌套走本进程一次性会话,`--session` 在那条路径上**静默不生效** —— 要分会话就在非嵌套的调用里指定;`--status`/`--stop` 在嵌套里则直接报错 |
+| 替换过 `winbash.exe` 之后报「daemon 没有协议版本(它是旧版),与本端(6)不兼容」 | **「升级与协议版本」**:旧 daemon 还活着是正常状态,处置只有一步 `winbash --stop`;`--stop`/`--status`/`--status-json` 刻意不参与版本检查,否则「要停它得先连上它」会死锁 |
+| 设了 `WINBASH_SESSION_NAME` 之后 `--stop`/`--status`/`--status-json`(或拉 daemon)出问题 | **「升级与协议版本」的「同类陷阱」**:它只给 `--session` 提供默认值,**不碰** `--serve`/`--stop`/`--status`/`--status-json`/`--fresh`(按值判断导致连 daemon 都起不来的旧 bug 已修;但这个变量只影响「执行脚本」那条路) |
+| 嵌套调用(winbash 里再调 winbash)里写 `--session`,不报错但也没落到那个会话 | **「嵌套调用」**:嵌套走本进程一次性会话,`--session` 在那条路径上**静默不生效** —— 要分会话就在非嵌套的调用里指定;`--status`/`--stop`/`--status-json` 在嵌套里则直接报错 |
 | 从 winbash 会话里跑 `smoke-gitbash.sh`,以 `2` 退出 | **「开发」**:smoke 刻意拒绝从 winbash 会话启动 —— 那 4 条 daemon 管理断言会齐刷刷假红;请从真 Git Bash 跑(`& 'C:\Program Files\Git\bin\bash.exe' ./smoke-gitbash.sh`) |
 
 ## 值保证与输出
@@ -866,7 +867,7 @@ winbash -c 'echo ${LEAK:-无}'            # → 无
 
 默认仍然是持久(不破坏既有行为),代价说清楚:`fresh` 会话用到 ② 层时,常驻 pwsh 引擎挂在
 Session 上,所以要重新拉起一次(约 350 ms);只用 ①/③ 层没有额外开销。`--fresh` 与
-`--serve`/`--stop`/`--status` 组合是用法错误(`exit 2`),**与 `--session` 同用也一样**:
+`--serve`/`--stop`/`--status`/`--status-json` 组合是用法错误(`exit 2`),**与 `--session` 同用也一样**:
 一个要求「只跑这一条」,一个要求「落到长期具名会话」,语义正交到没法凑一起。都不会静默忽略。
 
 **不持久的两样**,写出来免得拿它们当配置用(实测,两样都与真 `bash -c` 一致,**不是缺陷**):
@@ -940,12 +941,22 @@ Windows 上的 `go test ./...` 全部成功后，另有 `coverage.out` 和按函
 | 验收面 | 运行方式 | 记录标签 |
 |---|---|---|
 | Windows x64 原生（vet/test/smoke） | `ci.yml` push/PR 门禁 | `RAN`；失败即红 |
-| Windows ARM64 | `ci.yml` 只 `go build`；acceptance matrix 的原生 `windows-11-arm` 小套件 | 交叉构建 `COMPILE_ONLY`；原生 job `RAN`（runner 架构不符则 `SKIP/UNVERIFIED` 并失败） |
+| Windows ARM64 | `ci.yml` 只 `go build`；acceptance matrix 的原生 `windows-11-arm` 小套件 | 交叉构建 `COMPILE_ONLY`；原生 job `RAN`（runner 架构不符则明确 `FAIL` 并失败） |
 | 定向 race | acceptance matrix：`go test -race ./internal/ipc ./internal/client ./internal/shell`（无 gcc 时记录） | `RAN PASS` 或 `UNVERIFIED (-race 需要 C 编译器)` |
 | shuffled + 重复测试 | acceptance matrix：`-shuffle=<seed> -count=5`（核心包）与 `./internal/procjob -count=20` | `RAN PASS` 并保留 `seed` 与日志 |
 | OEM CP936 + 中文路径 Git 探测 | acceptance matrix 的 `cp936-oem` job 跑 `smoke-cp936.sh`（PATH 直遍历） | 原生 CP936 `RAN PASS`；非 936 runner 明确 `SKIP/UNVERIFIED`（仍需真机 CP936 验收）；解码样本单独 `RAN PASS` |
 | PowerShell MSI / MSIX | acceptance matrix 的 `powershell-channel` 矩阵 job，按实际安装渠道选择并置 PATH 后跑 `internal/pwsh` + `internal/winmgmt` | 安装渠道 `RAN PASS`；未安装渠道 `SKIP/UNVERIFIED`，不拿另一渠道冒充 |
 | Linux / macOS | 不适用（依赖 Windows API/服务/Job） | `NOT_APPLICABLE` |
+
+### 发布与供应链检查
+
+- `.github/workflows/release.yml` 只在推送 `v*` tag 时触发：先跑一次 `verify`（`go vet` + 全量 `go test`），
+  再构建 amd64/arm64；amd64 额外跑 Git Bash smoke，arm64 为交叉编译（原生运行时验收见上面的 acceptance matrix）。
+  打包复用 `package-windows.py`（含 README、中文文档、许可证、SBOM 与版本信息，并连续打包两次比对 `.zip.sha256`），
+  发布 job 才拥有 `contents: write`，上传 zip 与 `.zip.sha256`。
+- `.github/workflows/security-supply-chain.yml` 在 push main / PR / 手动触发时运行于 `windows-latest`，
+  使用固定版本 `govulncheck@v1.11.0` 扫描（项目是 Windows 专用实现，不能放在 Linux runner 上编译），
+  并上传模块 SBOM 与构建元数据。
 
 ### 验收：中文路径下的 Git Bash 探测
 
