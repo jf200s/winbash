@@ -168,3 +168,27 @@ func TestFirstSuspiciousPathEntryIgnoresQuotedSemicolon(t *testing.T) {
 		t.Fatalf("first suspicious entry = %q, want /tmp", got)
 	}
 }
+
+func TestKnownUnixCommandRejectsSystemSuffixVariants(t *testing.T) {
+	for _, name := range []string{"find", "find.exe", "SORT.EXE", "sed"} {
+		if !isKnownUnixCommand(name) {
+			t.Fatalf("%q not recognized", name)
+		}
+	}
+	if isKnownUnixCommand("my-find.exe") {
+		t.Fatal("unrelated command recognized")
+	}
+}
+
+func TestWindowsSystemBinaryOnlyMatchesSystemRoots(t *testing.T) {
+	t.Setenv("SystemRoot", `C:\\Windows`)
+	if !isWindowsSystemBinary(`C:\\Windows\\System32\\find.exe`) {
+		t.Fatal("System32 path not recognized")
+	}
+	if !isWindowsSystemBinary(`C:\\Windows\\SysWOW64\\sort.exe`) {
+		t.Fatal("SysWOW64 path not recognized")
+	}
+	if isWindowsSystemBinary(`C:\\Users\\me\\find.exe`) {
+		t.Fatal("user path falsely recognized")
+	}
+}

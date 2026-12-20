@@ -248,6 +248,21 @@ func Stop(endpoint string) error {
 }
 
 // Status 取 daemon 的状态(pid / cwd / ② 层引擎 / 会话池明细)。同样不拉起 daemon。
+// StatusJSON returns the versioned machine-readable daemon status.
+func StatusJSON(endpoint string) (string, error) {
+	if inSession() {
+		return "", fmt.Errorf("client: 你正跑在一个 winbash 会话里,看不到 daemon 状态")
+	}
+	resp, err := oneShot(endpoint, ipc.Request{Op: "status-json"}, true, manageTimeout, 0)
+	if err != nil {
+		return "", err
+	}
+	if !resp.OK {
+		return "", fmt.Errorf("client: daemon 拒绝 status-json: %s", strings.Join(resp.Errors, "; "))
+	}
+	return string(resp.Out), nil
+}
+
 func Status(endpoint string) (string, error) {
 	if inSession() {
 		// 嵌套里看不了 daemon 状态:去连它只会等到 300s 超时(理由见 EnvNested)。

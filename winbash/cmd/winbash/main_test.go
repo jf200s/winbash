@@ -192,21 +192,37 @@ func TestDiscoveryCommandsLocalStableAndSideEffectFree(t *testing.T) {
 
 	capJSON, _ := runTwice("--capabilities", "--json")
 	var report struct {
-		Schema      int      `json:"schema"`
-		Program     string   `json:"program"`
-		Version     string   `json:"version"`
-		Protocol    int      `json:"protocol"`
-		Platform    string   `json:"platform"`
-		Features    []string `json:"features"`
-		OutputModes []string `json:"output_modes"`
+		Schema           int                                           `json:"schema"`
+		Program          string                                        `json:"program"`
+		Version          string                                        `json:"version"`
+		Protocol         int                                           `json:"protocol"`
+		Platform         string                                        `json:"platform"`
+		Features         []string                                      `json:"features"`
+		OutputModes      []string                                      `json:"output_modes"`
+		Dependencies     []struct{ Name, Status, Path, Detail string } `json:"dependencies"`
+		NativeValidation map[string]string                             `json:"native_validation"`
 	}
 	if err := json.Unmarshal([]byte(capJSON), &report); err != nil {
 		t.Fatalf("--capabilities --json 不是合法 JSON: %v\n%s", err, capJSON)
 	}
-	if report.Schema != capabilitiesSchema || report.Program != "winbash" ||
+	if report.Schema != 2 || report.Program != "winbash" ||
 		report.Version == "" || report.Protocol != ipc.ProtoVersion ||
-		!strings.Contains(report.Platform, "/") {
+		!strings.Contains(report.Platform, "/") || len(report.Dependencies) != 2 || report.NativeValidation["acceptance"] == "" {
 		t.Fatalf("能力清单字段异常: %+v", report)
+	}
+	for _, dep := range report.Dependencies {
+		switch dep.Status {
+		case "available":
+			if dep.Path == "" || dep.Detail != "" {
+				t.Fatalf("available dependency shape: %+v", dep)
+			}
+		case "missing":
+			if dep.Path != "" || dep.Detail == "" {
+				t.Fatalf("missing dependency shape: %+v", dep)
+			}
+		default:
+			t.Fatalf("unexpected dependency status: %+v", dep)
+		}
 	}
 	for _, list := range [][]string{report.Features, report.OutputModes} {
 		if len(list) == 0 {
@@ -225,6 +241,12 @@ func TestDiscoveryCommandsRejectExtraArguments(t *testing.T) {
 		{"--version", "-c", "echo hi"},
 		{"--version", "extra"},
 		{"--capabilities", "--status"},
+		{"--status-json", "--fresh"},
+		{"--status-json", "--strict-cwd"},
+		{"--status-json", "--session", "named"},
+		{"--status-json", "--batch"},
+		{"--status-json", "--status"},
+		{"--status-json", "--json"},
 		{"--capabilities", "--endpoint", tmpEndpoint(t)},
 		{"--capabilities", "extra"},
 	} {
@@ -784,6 +806,7 @@ func TestOutputWriteFailuresChangeResult(t *testing.T) {
 				_ = f.Close()
 			})
 		}, "--batch 输出未写完"},
+		{"status-json", []string{"--endpoint", ep, "--status-json"}, false, nil, "输出未写完"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.prepare != nil {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -649,6 +650,35 @@ func TestFindPwshFindsKnownInstallsWhenPathMisses(t *testing.T) {
 	}
 	if _, err := os.Stat(p); err != nil && p != "pwsh.exe" {
 		t.Fatalf("findPwsh returned %q, which is neither an existing file nor the fallback name", p)
+	}
+}
+
+func TestFindPwshUsesExistingCandidateAndSkipsDirectories(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATH", "")
+	pf := filepath.Join(root, "pf")
+	la := filepath.Join(root, "la")
+	t.Setenv("ProgramFiles", pf)
+	t.Setenv("LOCALAPPDATA", la)
+	t.Setenv("USERPROFILE", filepath.Join(root, "up"))
+
+	if err := os.MkdirAll(filepath.Join(pf, "PowerShell", "7", "pwsh.exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := FindPwsh(); ok {
+		t.Fatalf("directory candidate accepted: %q", p)
+	}
+
+	want := filepath.Join(la, "Microsoft", "WindowsApps", "pwsh.exe")
+	if err := os.MkdirAll(filepath.Dir(want), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(want, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := FindPwsh()
+	if !ok || !strings.EqualFold(got, want) {
+		t.Fatalf("FindPwsh()=(%q,%v) want (%q,true)", got, ok, want)
 	}
 }
 

@@ -13,7 +13,7 @@ import (
 
 func TestScriptBatchRejectsOptions(t *testing.T) {
 	for _, args := range [][]string{
-		{"--serve"}, {"--stop"}, {"--status"}, {"--forget-session", "named"},
+		{"--serve"}, {"--stop"}, {"--status"}, {"--status-json"}, {"--forget-session", "named"},
 		{"--detach"}, {"--wait"}, {"-c", "echo hi"}, {"--script", "echo hi"}, {"echo"},
 		{"--json"}, {"-j"}, {"--json-batch", "-c", "sys os"}, {"--fresh", "--session", "named"},
 	} {

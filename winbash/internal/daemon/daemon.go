@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -622,6 +623,16 @@ func (d *daemon) handleConn(conn net.Conn, readTimeout time.Duration) {
 		closeConnGracefully(conn)
 		return
 
+	case "status-json":
+		out, err := d.statusJSON(conn)
+		if err != nil {
+			_ = writeResponse(conn, ipc.Response{Exit: 1, Errors: []string{"daemon: " + err.Error()}})
+		} else {
+			_ = writeResponse(conn, ipc.Response{OK: true, Out: out})
+		}
+		closeConnGracefully(conn)
+		return
+
 	case "":
 		// 空 op = 执行脚本,本次调用的主路径。显式写出来(而不是靠 switch 落空)
 		// 是为了让下面那个 default 能真的把「不认识的 op」拦住 ——
@@ -1181,12 +1192,24 @@ func (d *daemon) statusText(conn net.Conn) string {
 // 已持 d.mu。只读上次完成的结构化快照，不能为查状态等待握手或正在执行的命令。
 // warm 表示至少有一个可用引擎，并不意味着不同会话可以共享它。
 func (d *daemon) writeEngineStatus(b *strings.Builder) {
+	state, prewarmPID := d.engineStatusFieldsLocked()
+	fmt.Fprintf(b, "engine=%s\n", state)
+	if prewarmPID != nil {
+		fmt.Fprintf(b, "prewarm_pid=%d\n", *prewarmPID)
+	}
+}
+
+// engineStatusFieldsLocked is the structured source of truth shared by the
+// human status renderer and status-json. The caller must hold d.mu.
+func (d *daemon) engineStatusFieldsLocked() (state string, prewarmPID *int) {
 	st := d.standby.Status()
-	state := "cold"
+	state = "cold"
 	failed := st.State == pwsh.WarmFailed
 	switch st.State {
 	case pwsh.WarmReady:
 		state = "warm"
+		pid := st.PID
+		prewarmPID = &pid
 	case pwsh.WarmStarting:
 		state = "warming"
 	}
@@ -1201,10 +1224,7 @@ func (d *daemon) writeEngineStatus(b *strings.Builder) {
 	if state != "warm" && state != "warming" && failed {
 		state = "failed"
 	}
-	fmt.Fprintf(b, "engine=%s\n", state)
-	if st.State == pwsh.WarmReady {
-		fmt.Fprintf(b, "prewarm_pid=%d\n", st.PID)
-	}
+	return state, prewarmPID
 }
 
 // entryStatusLocked 返回一条会话的 (cwd, 结构化 pwsh 状态)。调用方必须持 d.mu。
@@ -1471,4 +1491,47 @@ func removeIfOwnedInstance(endpoint, mineAddr, mineToken string) {
 				endpoint, err, endpoint)
 		}
 	}
+}
+
+type statusJSONReport struct {
+	Schema           int                 `json:"schema"`
+	Protocol         int                 `json:"protocol"`
+	PID              int                 `json:"pid"`
+	Cwd              string              `json:"cwd"`
+	Addr             string              `json:"addr"`
+	Engine           string              `json:"engine"`
+	PrewarmPID       *int                `json:"prewarm_pid,omitempty"`
+	Sessions         int                 `json:"sessions"`
+	Running          int                 `json:"running"`
+	Dependencies     []map[string]string `json:"dependencies"`
+	NativeValidation map[string]string   `json:"native_validation"`
+}
+
+func (d *daemon) statusJSON(conn net.Conn) ([]byte, error) {
+	// Build this report from the same locked snapshots as statusText, rather than
+	// parsing the human-readable output.  The text format is deliberately a
+	// compatibility interface and is not an internal serialization: values such
+	// as session names, paths, and diagnostics can contain spaces or future
+	// punctuation without silently changing the JSON contract.
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.lastUsed = time.Now()
+	cwd, _ := entryStatusLocked(d.sessions[""])
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	engine, prewarmPID := d.engineStatusFieldsLocked()
+	r := statusJSONReport{
+		Schema: 1, Protocol: ipc.ProtoVersion, PID: os.Getpid(), Cwd: cwd,
+		Addr: conn.LocalAddr().String(), Engine: engine, PrewarmPID: prewarmPID,
+		Sessions: len(d.sessions), Running: d.running,
+		Dependencies: []map[string]string{
+			{"name": "Git for Windows", "status": "runtime_unverified"},
+			{"name": "PowerShell 7", "status": "runtime_unverified"},
+		},
+		NativeValidation: map[string]string{
+			"acceptance": "runtime_unverified", "note": "status-json does not replace native acceptance artifacts",
+		},
+	}
+	return json.Marshal(r)
 }

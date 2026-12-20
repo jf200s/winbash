@@ -9,19 +9,22 @@ import (
 	"sort"
 	"strings"
 
+	"winbash/internal/gitroot"
 	"winbash/internal/ipc"
+	"winbash/internal/pwsh"
 )
 
 // Version 可由构建时 -ldflags "-X main.Version=..." 覆盖；未设置时使用模块版本或 devel。
 var Version = ""
 
-const capabilitiesSchema = 1
+const capabilitiesSchema = 2
 
 const shortHelpText = `用法:
   winbash [flags] -c 'bash 脚本' [参数...]
   winbash [flags] 命令 [参数...]
   winbash --version | --help | --capabilities [--json]
-  winbash --serve | --stop | --status | --forget-session 名
+  winbash --status-json
+  winbash --serve | --stop | --status | --status-json | --forget-session 名
 
 常用 flags:
   -c, --script <脚本>      执行脚本; -c 后的位置参数成为 $0/$1...
@@ -53,14 +56,24 @@ func programVersion() string {
 	return "devel"
 }
 
+type capabilityDependency struct {
+	Name        string `json:"name"`
+	RequiredFor string `json:"required_for"`
+	Status      string `json:"status"`
+	Path        string `json:"path,omitempty"`
+	Detail      string `json:"detail,omitempty"`
+}
+
 type capabilityReport struct {
-	Schema      int      `json:"schema"`
-	Program     string   `json:"program"`
-	Version     string   `json:"version"`
-	Protocol    int      `json:"protocol"`
-	Platform    string   `json:"platform"`
-	Features    []string `json:"features"`
-	OutputModes []string `json:"output_modes"`
+	Schema           int                    `json:"schema"`
+	Program          string                 `json:"program"`
+	Version          string                 `json:"version"`
+	Protocol         int                    `json:"protocol"`
+	Platform         string                 `json:"platform"`
+	Features         []string               `json:"features"`
+	OutputModes      []string               `json:"output_modes"`
+	Dependencies     []capabilityDependency `json:"dependencies"`
+	NativeValidation map[string]string      `json:"native_validation"`
 }
 
 var capabilityFeatures = []string{
@@ -93,14 +106,32 @@ func currentCapabilities() capabilityReport {
 	sort.Strings(features)
 	modes := append([]string(nil), capabilityOutputModes...)
 	sort.Strings(modes)
+	deps := []capabilityDependency{}
+	gitUsr := gitroot.Default().Resolve()
+	gitDep := capabilityDependency{Name: "Git for Windows", RequiredFor: "Unix command layer", Status: "missing", Detail: "Git Bash usr\\bin not found"}
+	if gitUsr != "" {
+		gitDep.Status = "available"
+		gitDep.Path = gitUsr
+		gitDep.Detail = ""
+	}
+	deps = append(deps, gitDep)
+	pwDep := capabilityDependency{Name: "PowerShell 7", RequiredFor: "resident Windows management layer", Status: "missing", Detail: "pwsh.exe not found in PATH or standard install locations"}
+	if p, ok := pwsh.FindPwsh(); ok {
+		pwDep.Status = "available"
+		pwDep.Path = p
+		pwDep.Detail = ""
+	}
+	deps = append(deps, pwDep)
 	return capabilityReport{
-		Schema:      capabilitiesSchema,
-		Program:     "winbash",
-		Version:     programVersion(),
-		Protocol:    ipc.ProtoVersion,
-		Platform:    runtime.GOOS + "/" + runtime.GOARCH,
-		Features:    features,
-		OutputModes: modes,
+		Schema:           capabilitiesSchema,
+		Program:          "winbash",
+		Version:          programVersion(),
+		Protocol:         ipc.ProtoVersion,
+		Platform:         runtime.GOOS + "/" + runtime.GOARCH,
+		Features:         features,
+		OutputModes:      modes,
+		Dependencies:     deps,
+		NativeValidation: map[string]string{"acceptance": "not_run", "note": "cross-compilation is not runtime proof"},
 	}
 }
 
